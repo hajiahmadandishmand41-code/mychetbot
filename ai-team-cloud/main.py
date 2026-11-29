@@ -204,10 +204,48 @@ def call_free_model(
         messages=messages,
         max_tokens=max_tokens,
     )
-    content = response.choices[0].message.content
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("The free model returned an empty response.")
-    return content.strip()
+    if not response.choices:
+        logger.warning(
+            "OpenRouter returned no choices (model=%s, id=%s).",
+            getattr(response, "model", None),
+            getattr(response, "id", None),
+        )
+        raise RuntimeError("OpenRouter returned no completion choices.")
+
+    choice = response.choices[0]
+    message = choice.message
+    content = getattr(message, "content", None)
+
+    if isinstance(content, str):
+        text_content = content.strip()
+    elif isinstance(content, list):
+        text_parts = []
+        for part in content:
+            if isinstance(part, dict):
+                value = part.get("text")
+            else:
+                value = getattr(part, "text", None)
+            if isinstance(value, str) and value.strip():
+                text_parts.append(value.strip())
+        text_content = "\\n".join(text_parts).strip()
+    else:
+        text_content = ""
+
+    if not text_content:
+        refusal = getattr(message, "refusal", None)
+        tool_calls = getattr(message, "tool_calls", None)
+        logger.warning(
+            "OpenRouter returned no usable text (model=%s, finish_reason=%s, "
+            "content_type=%s, refusal_present=%s, tool_calls=%s).",
+            getattr(response, "model", None),
+            getattr(choice, "finish_reason", None),
+            type(content).__name__,
+            bool(refusal),
+            len(tool_calls) if tool_calls else 0,
+        )
+        raise RuntimeError("The free model returned no usable text content.")
+
+    return text_content
 
 
 def heuristic_specialist_selection(message: str) -> list[str]:
@@ -300,29 +338,10 @@ def run_code_managed_team(
     reservation: dict[str, Any],
     message: str,
 ) -> tuple[str, list[str]]:
-    """Manager routes in application code; specialists are ordinary text-completion calls."""
-    available = [
-        {"name": item["name"], "role": item["role"]} for item in SPECIALISTS
-    ]
-    router_prompt = (
-        "You are the central manager. Select the most relevant specialists for the task. "
-        "Choose between 1 and 3 names only from this list, and return strict JSON only in "
-        "this shape: {\"specialists\":[\"Research Analyst\"]}. "
-        "Do not include explanations or any other keys. "
-        f"Available specialists: {json.dumps(available, ensure_ascii=False)}"
-    )
-    router_answer = call_free_model(
-        client,
-        reservation,
-        [
-            {"role": "system", "content": router_prompt},
-            {"role": "user", "content": message},
-        ],
-        max_tokens=180,
-    )
-    selected_names = parse_specialist_selection(router_answer)
-    if not selected_names:
-        selected_names = heuristic_specialist_selection(message)
+    """Manager routes deterministically in code; specialists use ordinary text completions."""
+    # Route tasks deterministically in application code. This avoids spending a
+    # model call on JSON-only routing, which some free endpoints return without text.
+    selected_names = heuristic_specialist_selection(message)
 
     specialist_by_name = {item["name"]: item for item in SPECIALISTS}
     selected = [specialist_by_name[name] for name in selected_names]
