@@ -527,11 +527,43 @@ footer{padding:18px 4px;color:#64748b;font-size:12px}
 </header>
 <section class="warning">
 <strong>هشدار امنیتی:</strong>
-کلیدهایی که در فایل‌های عمومی GitHub پیدا می‌شوند ممکن است افشاشده، مسدودشده یا متعلق به دیگران باشند. این سامانه آن‌ها را جمع‌آوری یا استفاده نمی‌کند. برای هر ارائه‌دهنده، حساب خودت را بساز و کلید شخصی را فقط در Environment سرویس Render وارد کن.
+مخازن GitHub فقط فهرست راهنما هستند و کلید API آماده ارائه نمی‌کنند. این سرور کلیدهای افشاشده را جمع‌آوری یا استفاده نمی‌کند. فقط کلیدهایی را در Render ذخیره کن که خودت از ارائه‌دهنده گرفته‌ای.
+</section>
+<section class="card" style="margin-bottom:18px">
+<h2>اتصال‌های واقعی پشتیبانی‌شده در سرور</h2>
+<p>ترتیب پیش‌فرض مسیریابی: OpenRouter ← Groq ← Cloudflare Workers AI ← Cohere Trial. در صورت شکست خطای قابل‌بازیابی از ارائه‌دهنده، Agno مدل پشتیبان بعدی را امتحان می‌کند.</p>
+<p>اتصال‌های Z.ai و SambaNova به دلیل احتمال مصرف اعتبار/هزینه، تا زمان فعال‌سازی صریح در تنظیمات Render خاموش هستند.</p>
+<p id="provider-status" class="note">در حال بررسی اینکه کدام کلیدها در Render تنظیم شده‌اند...</p>
+<div class="links">
+<a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">کلید OpenRouter</a> ·
+<a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">کلید Groq</a> ·
+<a href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare Workers AI</a> ·
+<a href="https://dashboard.cohere.com/api-keys" target="_blank" rel="noopener noreferrer">کلید آزمایشی Cohere</a>
+</div>
+<p class="small">نام متغیرهای Render: OPENROUTER_API_KEY، GROQ_API_KEY، CLOUDFLARE_API_TOKEN و CLOUDFLARE_ACCOUNT_ID، COHERE_API_KEY. مقدار کلیدها فقط باید داخل Render وارد شود.</p>
 </section>
 <section class="grid">""" + items + """</section>
 <footer>پلن رایگان، دسترسی از کشور، محدودیت نرخ و قیمت‌ها ممکن است تغییر کنند. پیش از استفاده، مستندات رسمی ارائه‌دهنده را بررسی کن. داشتن چند مخزن به معنای داشتن چند منبع مستقل یا چند برابر شدن سهمیه نیست.</footer>
-</main></body></html>"""
+</main>
+<script>
+fetch('/health').then(response=>response.json()).then(data=>{
+ const configured=data.providers_configured||{};
+ const labels={
+  openrouter:'OpenRouter',
+  groq:'Groq',
+  cloudflare_workers_ai:'Cloudflare Workers AI',
+  cohere_trial:'Cohere Trial',
+  zai_key_present_but_paid_opt_in_required:'Z.ai (paid opt-in)',
+  sambanova_key_present_but_billing_opt_in_required:'SambaNova (credits/billing opt-in)',
+  custom_openai_compatible:'Custom API'
+ };
+ const active=Object.entries(configured).filter(([key,value])=>value).map(([key])=>labels[key]||key);
+ document.getElementById('provider-status').textContent=active.length
+  ? 'کلیدهای تنظیم‌شده در Render: '+active.join('، ')+'. اعتبار واقعی کلید و سهمیه هنوز آزمایش نشده است.'
+  : 'فعلاً هیچ کلید ارائه‌دهنده‌ای در Render شناسایی نشد. برای فعال‌سازی، کلید شخصی را در Environment وارد کن.';
+}).catch(()=>{document.getElementById('provider-status').textContent='وضعیت اتصال فعلاً قابل دریافت نیست.';});
+</script>
+</body></html>"""
 
 
 @app.get("/api/providers")
