@@ -224,7 +224,8 @@ def make_provider_models() -> list[tuple[str, Any]]:
 
 def configured_provider_names() -> list[str]:
     return [
-        name for name, _model in make_provider_models()
+        display_name
+        for display_name, _factory in make_provider_factories().values()
     ]
 
 
