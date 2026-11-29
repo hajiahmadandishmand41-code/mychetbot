@@ -1,55 +1,71 @@
 # AI Team Cloud
 
-A cloud-hosted Python/FastAPI + Agno team with one central manager and five specialist agents.
+Cloud-hosted FastAPI application with one central manager and five specialist roles.
 
-## Current authentication (no manual API-key entry)
+## Model provider and strict free-only routing
 
-The chat now uses Pollinations BYOP device authorization:
+The application uses the fixed OpenRouter model route:
 
-1. Open the service home page and click **اتصال امن حساب هوش مصنوعی**.
-2. Sign in to Pollinations and approve the device request in the browser.
-3. On the consent screen, set the spending budget to **$0** and grant only text access.
-4. The service receives the user-authorized secret key server-side. The user does not copy or paste an API key.
+`openrouter/free`
 
-Pollinations device authorization is documented at https://gen.pollinations.ai/docs. A user must still sign in and approve access; no service can safely obtain private account credentials without the account owner's consent.
+The model ID is hard-coded. It is not read from an environment variable or user input. The app does not send a paid model ID, configure a paid fallback, or switch to Pollinations/Groq/Gemini when OpenRouter fails.
 
-## Strict zero-cost policy
+OpenRouter documents `openrouter/free` as a router that selects a suitable free model. Free variants have zero model-token pricing, but remain rate-limited. The OpenRouter Free plan currently documents 50 requests per day and 20 requests per minute for free models; provider-side limits may be lower. Check current provider terms before relying on a quota:
+- https://openrouter.ai/collections/free-models/
+- https://openrouter.ai/pricing
 
-- The app discovers text models from `GET https://gen.pollinations.ai/text/models`.
-- It selects only models whose catalog reports both `promptTextTokens` and `completionTextTokens` as exactly zero and declares tool-calling support (`tools: true` or `capabilities.tool_calling: true`).
-- If no model meets those conditions, chat returns a service-unavailable error. It does not fall back to a model with a price.
-- A zero-price catalog result and a successful account login do not prove inference works. The first real user request is still an end-to-end test.
-- The model catalog and provider terms can change. Recheck the live catalog before relying on a specific model.
+The app adds a stricter in-memory safety cap of 45 model requests per UTC day and reserves at most five requests per task. The cap resets at UTC midnight and also resets when the Render process restarts; OpenRouter's own account limits remain the authoritative external limit. Render Free may sleep or restart.
 
-## Session and storage limits
+## Code-managed multi-agent orchestration
 
-- Pollinations secret keys are kept only in the Render process's memory and are not written to GitHub, Render environment variables, browser storage, or logs by this app.
-- The browser stores only the app's opaque session token in `sessionStorage`.
-- The PowerShell helper stores the app session token locally using Windows DPAPI encryption.
-- Render Free can suspend or restart the service. In-memory sessions are lost after a restart/sleep, so the user must approve a new device login. The PowerShell helper detects an expired session and starts the login flow again.
-- No account is silently charged by a paid model fallback. The consent budget must remain zero.
+Model tool-calling is not required.
+
+1. The central manager asks the model to select up to three relevant specialists.
+2. The application validates the selected names against a fixed allow-list.
+3. If the selection response is invalid, deterministic keyword routing chooses specialists.
+4. Selected specialist prompts run as ordinary text-completion requests, concurrently, with no external tools.
+5. The central manager synthesizes the specialist reports.
+
+The five specialists are Research Analyst, Software Architect, Programmer, Security Auditor, and Quality Engineer. One task uses between three and five model requests depending on how many specialist calls succeed. This means the 45-request internal cap is a maximum of roughly nine full tasks per UTC day, not an unlimited agent fleet.
+
+The agents do not have browser, shell, local filesystem, GitHub, or cloud-account access. They can analyze and generate code, but cannot independently execute external actions.
+
+## Required server configuration
+
+Set the following environment variable on the Render service:
+
+- `OPENROUTER_API_KEY`: API key created by the account owner at https://openrouter.ai/settings/keys
+
+Store the key only in Render's secret environment-variable settings. Do not commit it to GitHub, paste it into chat, or put it in the browser or PowerShell. The app reports whether the variable exists without revealing its value.
+
+If the key is missing, the app returns a configuration error before making any model request. No hidden or paid fallback is attempted.
+
+## App sign-in
+
+The existing Pollinations device flow is retained only as an app-session sign-in gate for compatibility with the current browser and PowerShell clients. After Pollinations approves the device, the returned Pollinations API key is validated and immediately discarded; it is not stored, sent to a model, or used for inference. Actual inference uses the server-side OpenRouter key.
+
+The browser stores only the app's opaque session token in `sessionStorage`. The PowerShell helper stores the token locally using Windows DPAPI. In-memory sessions are lost after Render restart/sleep, so the user must sign in again.
 
 ## Endpoints
 
-- `GET /` — Persian RTL web UI with Pollinations device authorization.
-- `GET /health` — public service and security-policy status.
-- `GET /api/free-models` — live zero-price, tool-capable model candidates.
-- `POST /api/auth/device/start` — start user device authorization.
-- `POST /api/auth/device/poll` — poll for user approval; returns only an app session token to the client.
+- `GET /` — Persian RTL web UI.
+- `GET /health` — public app/provider configuration status; no secret values.
+- `GET /api/free-models` — fixed free-route and configuration status.
+- `POST /api/auth/device/start` — start app-session sign-in.
+- `POST /api/auth/device/poll` — poll for device approval; returns an opaque app session token.
 - `GET /api/auth/session` — validate current app session.
-- `POST /api/auth/logout` — revoke current in-memory app session.
-- `POST /api/chat` — run the manager and relevant specialists.
-- `GET /providers` — directory of public GitHub reference repositories (not key repositories).
+- `POST /api/auth/logout` — revoke current in-memory session.
+- `POST /api/chat` — run code-managed orchestration on OpenRouter Free.
+- `GET /api/agents` — specialist definitions.
+- `GET /providers` — directory of public reference repositories (not API-key repositories).
 
 ## PowerShell client
 
-The file `ask.ps1` uses the existing cloud service URL by default. It checks a locally DPAPI-protected session, opens the Pollinations approval page when necessary, then submits the task.
-
-It does not ask for a provider API key. The user still needs to approve their Pollinations account at first login and again after the Render instance restarts.
+`ask.ps1` uses the existing cloud service URL. It checks a locally DPAPI-protected session, starts app-session sign-in when required, submits a task, and opens the result in the browser.
 
 ## Important boundaries
 
-- GitHub "awesome" repositories are catalogs, not stores of API keys. This service does not collect leaked or third-party credentials.
-- No browser, shell, local filesystem, GitHub, or cloud-account tools are attached to the agents. They can analyze and generate code but cannot independently execute external actions.
-- The five specialist agents may produce multiple model calls per task; only a verified zero-price model is allowed by this implementation.
+- GitHub "awesome" repositories are directories, not stores of working API keys.
+- OpenRouter free-tier availability, rate limits, geography, model availability, and provider terms can change.
+- A zero-price model route does not mean unlimited capacity or guaranteed uptime.
 - This is a prototype, not a production-uptime service.
