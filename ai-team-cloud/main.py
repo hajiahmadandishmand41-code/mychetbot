@@ -899,16 +899,16 @@ footer{padding:18px 4px;color:#64748b;font-size:12px}
 مخازن GitHub فقط فهرست راهنما هستند و کلید API آماده ارائه نمی‌کنند. این سرور کلیدهای افشاشده را جمع‌آوری یا استفاده نمی‌کند. فقط کلیدهایی را در Render ذخیره کن که خودت از ارائه‌دهنده گرفته‌ای.
 </section>
 <section class="card" style="margin-bottom:18px">
-<h2>روش اتصال فعلی تیم</h2>
-<p>این نسخه از Pollinations با روش تأیید حساب (Device Authorization) استفاده می‌کند. در صفحهٔ اصلی روی «اتصال امن حساب هوش مصنوعی» بزن؛ لازم نیست API Key بسازی، کپی کنی یا در Render وارد کنی.</p>
-<p>هنگام تأیید حساب، بودجه را روی صفر دالر تنظیم کن و فقط دسترسی متن را بده. برنامه تنها مدل‌هایی را می‌پذیرد که فهرست زنده، قیمت ورودی و خروجی متن را دقیقاً صفر و پشتیبانی ابزار را تأیید کند.</p>
-<p id="provider-status" class="note">در حال بررسی مدل‌های رایگانِ واجد شرایط...</p>
+<h2>روش اجرای فعلی تیم</h2>
+<p>مدل‌گردان ثابت <code>openrouter/free</code> در OpenRouter استفاده می‌شود؛ برنامه شناسهٔ مدل پولی ارسال نمی‌کند و مدل پولی را جایگزین نمی‌کند.</p>
+<p>برای فعال‌کردن اتصال، یک کلید API از حساب خود در OpenRouter بساز و آن را فقط به‌صورت متغیر محرمانه با نام <code>OPENROUTER_API_KEY</code> در Render ثبت کن. کلید را در GitHub، صفحهٔ مرورگر یا PowerShell قرار نده.</p>
+<p id="provider-status" class="note">در حال بررسی پیکربندی OpenRouter Free...</p>
 <div class="links">
-<a href="https://enter.pollinations.ai/" target="_blank" rel="noopener noreferrer">حساب Pollinations</a> ·
-<a href="https://gen.pollinations.ai/docs" target="_blank" rel="noopener noreferrer">مستندات رسمی و شرایط API</a> ·
-<a href="https://gen.pollinations.ai/text/models" target="_blank" rel="noopener noreferrer">فهرست زندهٔ مدل‌های متن</a>
+<a href="https://openrouter.ai/settings/keys" target="_blank" rel="noopener noreferrer">ساخت کلید API در OpenRouter</a> ·
+<a href="https://openrouter.ai/collections/free-models" target="_blank" rel="noopener noreferrer">فهرست مدل‌های رایگان</a> ·
+<a href="https://openrouter.ai/docs" target="_blank" rel="noopener noreferrer">مستندات رسمی OpenRouter</a>
 </div>
-<p class="small">کلید خصوصی پس از اجازهٔ صاحب حساب، فقط در حافظهٔ سرور نگهداری می‌شود و در GitHub یا متغیرهای Render ذخیره نمی‌شود. به دلیل استفاده از حافظهٔ موقت Render Free، پس از خواب یا راه‌اندازی دوباره باید اتصال حساب را دوباره تأیید کنی. هیچ مدل پولی به‌عنوان جایگزین استفاده نمی‌شود.</p>
+<p class="small">این برنامه حداکثر ۴۵ درخواست مدل در روز UTC و حداکثر ۵ درخواست برای هر وظیفه رزرو می‌کند. پلن رایگان OpenRouter نیز سقف و محدودیت نرخ خود را جداگانه اعمال می‌کند. نشست ورود برنامه در حافظهٔ Render نگهداری می‌شود و پس از راه‌اندازی دوباره باید دوباره وارد شوی.</p>
 </section>
 <section class="grid">""" + items + """</section>
 <footer>پلن رایگان، دسترسی از کشور، محدودیت نرخ و قیمت‌ها ممکن است تغییر کنند. پیش از استفاده، مستندات رسمی ارائه‌دهنده را بررسی کن. داشتن چند مخزن به معنای داشتن چند منبع مستقل یا چند برابر شدن سهمیه نیست.</footer>
@@ -918,9 +918,9 @@ fetch('/api/free-models').then(async response=>{
  const data=await response.json();
  if(!response.ok) throw new Error('Model catalog unavailable');
  const count=Number(data.count||0);
- document.getElementById('provider-status').textContent=count
-  ? 'تعداد مدل‌های دارای قیمت صفر و پشتیبانی ابزار در فهرست زنده: '+count+'. این فقط کشف مدل است؛ پاسخ واقعی پس از ورود حساب آزمایش می‌شود.'
-  : 'در حال حاضر هیچ مدل متنی با قیمت ورودی و خروجی صفر و پشتیبانی ابزار در فهرست زنده تأیید نشد؛ برنامه مدل پولی را جایگزین نمی‌کند.';
+ document.getElementById('provider-status').textContent=data.provider_configured
+  ? 'OpenRouter Free پیکربندی شده است. واگذاری به متخصصان در کد برنامه انجام می‌شود و به قابلیت Tool Calling مدل نیاز نیست.'
+  : 'OPENROUTER_API_KEY در Render تنظیم نشده است؛ تا زمان ثبت کلید، هیچ درخواست مدلی ارسال نمی‌شود.';
 }).catch(()=>{document.getElementById('provider-status').textContent='فهرست مدل‌های زنده قابل دریافت نیست؛ بعداً دوباره بررسی کن.';});
 </script>
 </body></html>"""
@@ -981,7 +981,7 @@ def agents(authorization: Optional[str] = Header(default=None)) -> dict:
     require_auth(authorization)
     return {
         "manager": "Central Manager",
-        "mode": "coordinate",
+        "mode": "code-managed",
         "specialists": [
             {"name": item["name"], "role": item["role"]} for item in SPECIALISTS
         ],
