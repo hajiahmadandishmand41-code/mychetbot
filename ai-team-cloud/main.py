@@ -227,7 +227,7 @@ def call_free_model(
                 value = getattr(part, "text", None)
             if isinstance(value, str) and value.strip():
                 text_parts.append(value.strip())
-        text_content = "\\n".join(text_parts).strip()
+        text_content = "\n".join(text_parts).strip()
     else:
         text_content = ""
 
