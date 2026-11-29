@@ -217,8 +217,8 @@ def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
 
 def make_provider_models() -> list[tuple[str, Any]]:
     return [
-        (provider_key, factory[1]())
-        for provider_key, factory in make_provider_factories().items()
+        (provider[0], provider[1]())
+        for provider in make_provider_factories().values()
     ]
 
 
