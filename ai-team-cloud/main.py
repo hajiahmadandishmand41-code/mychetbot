@@ -2,7 +2,11 @@ import logging
 import os
 import secrets
 import threading
+import time
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
+
+import httpx
 
 from agno.agent import Agent
 from agno.models.openai import OpenAIChat
@@ -38,12 +42,23 @@ CUSTOM_LLM_BASE_URL = os.getenv("CUSTOM_LLM_BASE_URL", "")
 CUSTOM_LLM_MODEL = os.getenv("CUSTOM_LLM_MODEL", "")
 CUSTOM_LLM_NAME = os.getenv("CUSTOM_LLM_NAME", "Custom OpenAI-compatible")
 CUSTOM_LLM_ENABLE = os.getenv("CUSTOM_LLM_ENABLE", "").lower() == "true"
+POLLINATIONS_MODELS_URL = "https://gen.pollinations.ai/text/models"
+POLLINATIONS_API_BASE_URL = "https://gen.pollinations.ai/v1"
+POLLINATIONS_MODEL = os.getenv("POLLINATIONS_MODEL", "").strip()
+POLLINATIONS_DEVICE_CODE_URL = "https://enter.pollinations.ai/api/device/code"
+POLLINATIONS_DEVICE_TOKEN_URL = "https://enter.pollinations.ai/api/device/token"
 AI_PROVIDER_ORDER = os.getenv(
     "AI_PROVIDER_ORDER",
     "openrouter,groq,cloudflare,cohere,zai,sambanova,custom",
 )
 
 chat_lock = threading.Lock()
+auth_lock = threading.RLock()
+pending_devices: dict[str, dict[str, Any]] = {}
+authorized_sessions: dict[str, dict[str, Any]] = {}
+FREE_MODEL_CACHE_SECONDS = 300
+free_model_cache: list[str] = []
+free_model_cache_at = 0.0
 
 
 class ChatRequest(BaseModel):
@@ -215,53 +230,127 @@ def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
     return ordered
 
 
-def make_provider_models() -> list[tuple[str, Any]]:
-    return [
-        (provider[0], provider[1]())
-        for provider in make_provider_factories().values()
-    ]
+def _records_from_catalog(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("data", "models", "items"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+    return []
 
 
-def configured_provider_names() -> list[str]:
-    return [
-        display_name
-        for display_name, _factory in make_provider_factories().values()
-    ]
+def _zero_price(pricing: dict[str, Any], names: tuple[str, ...]) -> bool:
+    for name in names:
+        if name in pricing:
+            try:
+                return Decimal(str(pricing[name])) == 0
+            except (InvalidOperation, TypeError, ValueError):
+                return False
+    return False
 
 
-def provider_configuration_status() -> dict[str, bool]:
-    return {
-        "openrouter": bool(OPENROUTER_API_KEY),
-        "groq": bool(GROQ_API_KEY),
-        "cloudflare_workers_ai": bool(CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID),
-        "cohere_trial": bool(COHERE_API_KEY),
-        "zai_key_present_but_paid_opt_in_required": bool(ZAI_API_KEY and ZAI_ENABLE_PAID),
-        "sambanova_key_present_but_billing_opt_in_required": bool(
-            SAMBANOVA_API_KEY and SAMBANOVA_ENABLE_BILLING
-        ),
-        "custom_openai_compatible": bool(
-            CUSTOM_LLM_ENABLE
-            and CUSTOM_LLM_API_KEY
-            and CUSTOM_LLM_BASE_URL.startswith("https://")
-            and CUSTOM_LLM_MODEL
-        ),
-    }
+def _supports_tool_calling(model: dict[str, Any]) -> bool:
+    capabilities = model.get("capabilities")
+    if isinstance(capabilities, dict):
+        return capabilities.get("tool_calling") is True
+    if isinstance(capabilities, list):
+        return "tool_calling" in capabilities
+    return model.get("tool_calling") is True
 
 
-def build_team() -> Optional[Team]:
-    team_models = make_provider_models()
+def discover_zero_price_tool_models(force_refresh: bool = False) -> list[str]:
+    """Fail closed: only use catalog-listed text models with zero input/output price
+    and declared tool-calling support. Never infer that a missing price is free.
+    """
+    global free_model_cache, free_model_cache_at
+    now = time.monotonic()
+    with auth_lock:
+        if (
+            not force_refresh
+            and free_model_cache_at
+            and now - free_model_cache_at < FREE_MODEL_CACHE_SECONDS
+        ):
+            return list(free_model_cache)
+
+    try:
+        response = httpx.get(POLLINATIONS_MODELS_URL, timeout=12.0)
+        response.raise_for_status()
+        records = _records_from_catalog(response.json())
+        candidates: list[str] = []
+        for record in records:
+            model_id = record.get("id") or record.get("model") or record.get("name")
+            if not isinstance(model_id, str) or not model_id.strip():
+                continue
+            pricing = record.get("pricing")
+            if not isinstance(pricing, dict):
+                pricing = record
+            prompt_is_free = _zero_price(
+                pricing,
+                ("promptTextTokens", "prompt_text_tokens", "inputTextTokens"),
+            )
+            completion_is_free = _zero_price(
+                pricing,
+                ("completionTextTokens", "completion_text_tokens", "outputTextTokens"),
+            )
+            if prompt_is_free and completion_is_free and _supports_tool_calling(record):
+                candidates.append(model_id.strip())
+
+        candidates = sorted(set(candidates))
+        with auth_lock:
+            free_model_cache = candidates
+            free_model_cache_at = time.monotonic()
+        return list(candidates)
+    except Exception as exc:
+        logger.warning("Could not refresh Pollinations model catalog (%s).", type(exc).__name__)
+        with auth_lock:
+            return list(free_model_cache)
+
+
+def selected_zero_price_model() -> Optional[str]:
+    models = discover_zero_price_tool_models()
+    if POLLINATIONS_MODEL:
+        return POLLINATIONS_MODEL if POLLINATIONS_MODEL in models else None
+    return models[0] if models else None
+
+
+def make_provider_models(user_api_key: Optional[str] = None) -> list[tuple[str, Any]]:
+    """Build only a Pollinations model explicitly authorized by the current user.
+
+    No environment-configured provider is used as a fallback here. This keeps a
+    zero-budget session from silently falling through to a billable provider.
+    """
+    if not user_api_key:
+        return []
+
+    model_id = selected_zero_price_model()
+    if not model_id:
+        return []
+
+    model = OpenAIChat(
+        id=model_id,
+        api_key=user_api_key,
+        base_url=POLLINATIONS_API_BASE_URL,
+        max_tokens=1200,
+    )
+    return [("Pollinations (zero-price text model)", model)]
+
+
+def build_team(user_api_key: Optional[str] = None) -> Optional[Team]:
+    team_models = make_provider_models(user_api_key)
     if not team_models:
         return None
 
     members = []
     for specialist in SPECIALISTS:
-        member_models = make_provider_models()
+        member_models = make_provider_models(user_api_key)
         members.append(
             Agent(
                 name=specialist["name"],
                 role=specialist["role"],
                 model=member_models[0][1],
-                fallback_models=[model for _name, model in member_models[1:]],
+                fallback_models=[],
                 instructions=specialist["instructions"],
                 markdown=True,
             )
@@ -271,7 +360,7 @@ def build_team() -> Optional[Team]:
         name="Central Manager",
         mode=TeamMode.coordinate,
         model=team_models[0][1],
-        fallback_models=[model for _name, model in team_models[1:]],
+        fallback_models=[],
         members=members,
         instructions=[
             "You are the central manager of a five-specialist AI team.",
@@ -284,13 +373,203 @@ def build_team() -> Optional[Team]:
             "For operations that could delete data, spend money, expose secrets, or affect production, require explicit human approval.",
             "Do not ask the user to paste API keys, passwords, or private tokens into chat.",
             "Use concise Markdown and provide step-by-step commands when useful.",
+            "The model is selected only from the live Pollinations text catalog when both input and output token prices are exactly zero and tool calling is enabled.",
         ],
         markdown=True,
         show_members_responses=False,
     )
 
 
-team = build_team()
+def session_token_from_header(authorization: Optional[str]) -> Optional[str]:
+    if not authorization:
+        return None
+    scheme, separator, token = authorization.partition(" ")
+    if not separator or scheme.lower() != "bearer" or not token.strip():
+        return None
+    return token.strip()
+
+
+def active_session(session_token: Optional[str]) -> Optional[dict[str, Any]]:
+    if not session_token:
+        return None
+    now = time.time()
+    with auth_lock:
+        session = authorized_sessions.get(session_token)
+        if not session:
+            return None
+        if session.get("expires_at", 0) <= now:
+            authorized_sessions.pop(session_token, None)
+            return None
+        return session
+
+
+def require_auth(authorization: Optional[str]) -> None:
+    supplied = session_token_from_header(authorization)
+    if API_TOKEN and supplied and secrets.compare_digest(API_TOKEN, supplied):
+        return
+    if active_session(supplied):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="Session missing or expired. Connect your Pollinations account again.",
+    )
+
+
+def pollinations_api_key(authorization: Optional[str]) -> Optional[str]:
+    supplied = session_token_from_header(authorization)
+    session = active_session(supplied)
+    if not session:
+        return None
+    key = session.get("pollinations_api_key")
+    return key if isinstance(key, str) and key.startswith("sk_") else None
+
+
+class DevicePollRequest(BaseModel):
+    flow_id: str = Field(min_length=16, max_length=128)
+
+
+@app.post("/api/auth/device/start")
+async def start_pollinations_device_flow() -> dict:
+    """Start Pollinations BYOP device authorization without asking for an API key."""
+    now = time.time()
+    with auth_lock:
+        expired_ids = [
+            key for key, value in pending_devices.items()
+            if value.get("expires_at", 0) <= now
+        ]
+        for key in expired_ids:
+            pending_devices.pop(key, None)
+        if len(pending_devices) >= 50:
+            raise HTTPException(status_code=429, detail="Too many pending sign-in attempts.")
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(POLLINATIONS_DEVICE_CODE_URL, json={})
+        response.raise_for_status()
+        data = response.json()
+    except Exception as exc:
+        logger.warning("Could not start Pollinations device authorization (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="Could not start Pollinations sign-in. Try again later.",
+        ) from None
+
+    device_code = data.get("device_code")
+    verification_uri = data.get("verification_uri_complete") or data.get("verification_uri")
+    user_code = data.get("user_code")
+    if not all(isinstance(value, str) and value for value in (device_code, verification_uri, user_code)):
+        raise HTTPException(status_code=502, detail="Pollinations returned an incomplete device authorization response.")
+
+    flow_id = secrets.token_urlsafe(24)
+    interval = max(5, int(data.get("interval", 5)))
+    expires_in = max(60, int(data.get("expires_in", 1800)))
+    with auth_lock:
+        pending_devices[flow_id] = {
+            "device_code": device_code,
+            "interval": interval,
+            "expires_at": time.time() + expires_in,
+        }
+
+    return {
+        "flow_id": flow_id,
+        "verification_uri": verification_uri,
+        "verification_uri_complete": data.get("verification_uri_complete") or verification_uri,
+        "user_code": user_code,
+        "interval": interval,
+        "expires_in": expires_in,
+        "budget_notice": "On the Pollinations consent screen, keep the spending budget at $0. The server only selects models with exactly zero input and output prices.",
+    }
+
+
+@app.post("/api/auth/device/poll")
+async def poll_pollinations_device_flow(request: DevicePollRequest) -> dict:
+    with auth_lock:
+        flow = pending_devices.get(request.flow_id)
+        if not flow:
+            raise HTTPException(status_code=404, detail="Sign-in request not found or already completed.")
+        if flow.get("expires_at", 0) <= time.time():
+            pending_devices.pop(request.flow_id, None)
+            raise HTTPException(status_code=410, detail="Sign-in code expired. Start a new sign-in.")
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                POLLINATIONS_DEVICE_TOKEN_URL,
+                json={"device_code": flow["device_code"]},
+            )
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+    except Exception as exc:
+        logger.warning("Pollinations device polling failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Pollinations sign-in could not be checked.") from None
+
+    error = data.get("error")
+    if error == "authorization_pending":
+        return {"status": "pending", "interval": flow["interval"]}
+    if error == "slow_down":
+        with auth_lock:
+            if request.flow_id in pending_devices:
+                pending_devices[request.flow_id]["interval"] = min(30, int(flow["interval"]) + 5)
+        return {"status": "pending", "interval": min(30, int(flow["interval"]) + 5)}
+    if error:
+        with auth_lock:
+            pending_devices.pop(request.flow_id, None)
+        raise HTTPException(status_code=400, detail="Pollinations authorization was not completed: " + str(error))
+
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail="Pollinations returned an unexpected sign-in response.")
+
+    api_key = data.get("access_token")
+    if not isinstance(api_key, str) or not api_key.startswith("sk_"):
+        raise HTTPException(status_code=502, detail="Pollinations did not return a valid authorized session.")
+
+    expires_in = max(60, int(data.get("expires_in", 604800)))
+    local_session_token = secrets.token_urlsafe(36)
+    with auth_lock:
+        pending_devices.pop(request.flow_id, None)
+        authorized_sessions[local_session_token] = {
+            "pollinations_api_key": api_key,
+            "expires_at": time.time() + expires_in,
+        }
+
+    return {
+        "status": "authorized",
+        "session_token": local_session_token,
+        "expires_in": expires_in,
+        "provider": "Pollinations",
+    }
+
+
+@app.get("/api/auth/session")
+def check_local_session(authorization: Optional[str] = Header(default=None)) -> dict:
+    session = active_session(session_token_from_header(authorization))
+    return {
+        "authenticated": bool(session),
+        "expires_at": int(session["expires_at"]) if session else None,
+        "provider": "Pollinations" if session else None,
+    }
+
+
+@app.post("/api/auth/logout")
+def logout_local_session(authorization: Optional[str] = Header(default=None)) -> dict:
+    supplied = session_token_from_header(authorization)
+    with auth_lock:
+        removed = authorized_sessions.pop(supplied, None) is not None if supplied else False
+    return {"logged_out": removed}
+
+
+@app.get("/api/free-models")
+def api_free_models() -> dict:
+    models = discover_zero_price_tool_models()
+    return {
+        "count": len(models),
+        "models": models,
+        "selection_policy": "Only models whose live catalog input and output text-token prices are both exactly zero and whose catalog declares tool-calling support.",
+        "paid_fallbacks_enabled": False,
+    }
+
 
 app = FastAPI(
     title=APP_NAME,
@@ -300,15 +579,15 @@ app = FastAPI(
 
 
 def require_auth(authorization: Optional[str]) -> None:
-    if not API_TOKEN:
-        raise HTTPException(
-            status_code=503,
-            detail="Server setup incomplete: set API_TOKEN in the hosting dashboard.",
-        )
-
-    expected = f"Bearer {API_TOKEN}"
-    if authorization is None or not secrets.compare_digest(authorization, expected):
-        raise HTTPException(status_code=401, detail="Invalid or missing access token.")
+    supplied = session_token_from_header(authorization)
+    if API_TOKEN and supplied and secrets.compare_digest(API_TOKEN, supplied):
+        return
+    if active_session(supplied):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="Session missing or expired. Connect your Pollinations account again.",
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -318,52 +597,162 @@ def home() -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI Team Cloud</title>
+<title>تیم هوش مصنوعی ابری</title>
 <style>
 *{box-sizing:border-box}
-body{font-family:Tahoma,Arial,sans-serif;background:#f3f5f7;color:#18212b;margin:0;padding:24px;line-height:1.9}
-main{max-width:850px;margin:30px auto;background:#fff;border:1px solid #e2e7eb;border-radius:18px;padding:24px}
-h1{font-size:24px;margin-top:0;color:#176b48}
+body{font-family:Tahoma,Arial,sans-serif;background:#f3f5f7;color:#18212b;margin:0;padding:20px;line-height:2}
+main{max-width:900px;margin:22px auto;background:#fff;border:1px solid #e2e7eb;border-radius:18px;padding:24px}
+h1{font-size:25px;margin:0;color:#176b48}
 p{color:#52606d}
-textarea,input{width:100%;font:inherit;padding:12px;border:1px solid #cbd5df;border-radius:10px;margin:8px 0}
-textarea{min-height:140px;resize:vertical}
-button{background:#176b48;color:white;border:0;padding:12px 22px;border-radius:10px;font:inherit;cursor:pointer}
-#answer{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:20px;background:#f7f9fa;padding:18px;border-radius:10px;min-height:80px}
+textarea{width:100%;font:inherit;padding:12px;border:1px solid #cbd5df;border-radius:10px;min-height:145px;margin:10px 0;resize:vertical}
+button{background:#176b48;color:white;border:0;padding:12px 20px;border-radius:10px;font:inherit;cursor:pointer;margin:4px}
+button:disabled{opacity:.5;cursor:not-allowed}
+.secondary{background:#475569}
+#answer,#signin{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:16px;background:#f7f9fa;padding:16px;border-radius:10px}
+#signin{background:#f0f7f2;border:1px solid #d5e8dc}
 .small{font-size:12px;color:#64748b}
+.code{font-size:22px;letter-spacing:2px;font-weight:bold;direction:ltr;display:inline-block}
+a{color:#176b48}
+.status{font-weight:bold}
 </style>
 </head>
 <body>
 <main>
 <h1>مدیر مرکزی تیم هوش مصنوعی</h1>
-<p>یک درخواست بنویس. مدیر مرکزی در صورت نیاز از پنج متخصص کمک می‌گیرد.</p>
-<label>کلید دسترسی سرور (API_TOKEN)</label>
-<input id="token" type="password" autocomplete="off" placeholder="کلید دسترسی را از مدیر سرور دریافت کن">
-<label>درخواست تو</label>
-<textarea id="message" placeholder="مثلاً: برای ساخت یک وب‌سایت امن، معماری و مراحل اجرا را طراحی کن."></textarea>
-<button id="send">ارسال به مدیر مرکزی</button>
-<div id="answer">پاسخ اینجا نمایش داده می‌شود.</div>
-<p class="small">این نسخه فعلاً ابزار اجرای فرمان، تغییر فایل یا دسترسی به حساب‌های خارجی ندارد.</p>
-<p><a href="/providers">مشاهده فهرست ۸ مخزن راهنمای API رایگان</a></p>
+<p>برای فعال‌کردن تیم، حساب Pollinations خود را یک‌بار تأیید کن. نیازی به ساخت، کپی یا واردکردن دستی API Key نیست.</p>
+<div id="signin">
+  <div class="status" id="auth-status">وضعیت اتصال: هنوز وارد نشده‌ای.</div>
+  <button id="connect">اتصال امن حساب هوش مصنوعی</button>
+  <button id="logout" class="secondary" hidden>قطع اتصال</button>
+  <div id="device-info"></div>
+  <p class="small">در صفحهٔ تأیید ارائه‌دهنده، سقف مصرف را روی ۰ دالر نگه‌دار و دسترسی را فقط به متن محدود کن. این برنامه فقط مدلی را اجرا می‌کند که قیمت ورودی و خروجی آن در فهرست زنده دقیقاً صفر باشد؛ مدل پولی جایگزین نمی‌شود.</p>
+</div>
+<p id="model-status" class="small">در حال بررسی مدل‌های متنی واقعاً رایگان و دارای ابزار...</p>
+<label for="message"><strong>درخواست خود را بنویس</strong></label>
+<textarea id="message" placeholder="مثلاً: برای ساخت یک برنامهٔ امن، معماری، کد و مراحل آزمایش را طراحی کن." disabled></textarea>
+<button id="send" disabled>ارسال به مدیر مرکزی</button>
+<div id="answer">پاسخ تیم اینجا نمایش داده می‌شود.</div>
+<p class="small">کلید Pollinations در حافظهٔ سرور نگهداری می‌شود و در GitHub، فایل‌ها یا متغیرهای Render ذخیره نمی‌شود. توکن نشست محلی فقط در حافظهٔ نشست مرورگر نگهداری می‌شود.</p>
+<p><a href="/providers">مشاهدهٔ فهرست مخزن‌های راهنمای API</a> · <a href="/health">وضعیت سرویس</a></p>
 </main>
 <script>
-const send=document.getElementById('send');
-send.addEventListener('click',async()=>{
- const token=document.getElementById('token').value.trim();
- const message=document.getElementById('message').value.trim();
- const answer=document.getElementById('answer');
- if(!token||!message){answer.textContent='کلید دسترسی و متن درخواست لازم است.';return;}
- send.disabled=true; answer.textContent='در حال اجرای تیم... ممکن است مدل رایگان کمی تأخیر داشته باشد.';
- try{
-  const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify({message})});
-  const data=await response.json();
-  if(!response.ok) throw new Error(data.detail||('HTTP '+response.status));
-  answer.textContent=data.answer;
- }catch(error){answer.textContent='خطا: '+error.message;}
- finally{send.disabled=false;}
+const connectButton=document.getElementById('connect');
+const logoutButton=document.getElementById('logout');
+const authStatus=document.getElementById('auth-status');
+const deviceInfo=document.getElementById('device-info');
+const modelStatus=document.getElementById('model-status');
+const messageBox=document.getElementById('message');
+const sendButton=document.getElementById('send');
+const answerBox=document.getElementById('answer');
+let sessionToken=sessionStorage.getItem('aiTeamSession')||'';
+let freeModelCount=0;
+
+function setConnected(value){
+  authStatus.textContent=value?'وضعیت اتصال: حساب Pollinations متصل است.':'وضعیت اتصال: هنوز وارد نشده‌ای.';
+  messageBox.disabled=!value||freeModelCount===0;
+  sendButton.disabled=!value||freeModelCount===0;
+  logoutButton.hidden=!value;
+  connectButton.hidden=value;
+}
+async function refreshModels(){
+  try{
+    const response=await fetch('/api/free-models',{cache:'no-store'});
+    const data=await response.json();
+    freeModelCount=Number(data.count||0);
+    modelStatus.textContent=freeModelCount
+      ? 'مدل‌های متنی با قیمت صفر و پشتیبانی از ابزار پیدا شد: '+freeModelCount+' مدل.'
+      : 'اکنون هیچ مدل متنی با قیمت صفر و پشتیبانی از ابزار در فهرست زنده تأیید نشد؛ هیچ مدل پولی استفاده نخواهد شد.';
+  }catch(e){
+    modelStatus.textContent='فهرست مدل‌های رایگان در دسترس نیست؛ بعداً دوباره بررسی کن.';
+    freeModelCount=0;
+  }
+}
+async function validateSession(){
+  if(!sessionToken){setConnected(false);return;}
+  try{
+    const response=await fetch('/api/auth/session',{headers:{'Authorization':'Bearer '+sessionToken}});
+    const data=await response.json();
+    if(data.authenticated){setConnected(true);return;}
+  }catch(e){}
+  sessionToken='';
+  sessionStorage.removeItem('aiTeamSession');
+  setConnected(false);
+}
+connectButton.addEventListener('click',async()=>{
+  connectButton.disabled=true;
+  deviceInfo.textContent='در حال ساخت درخواست ورود امن...';
+  let authWindow=window.open('about:blank','_blank');
+  try{
+    const response=await fetch('/api/auth/device/start',{method:'POST'});
+    const data=await response.json();
+    if(!response.ok) throw new Error(data.detail||('HTTP '+response.status));
+    const verifyUrl=data.verification_uri_complete||data.verification_uri;
+    if(authWindow){authWindow.location=verifyUrl;}
+    deviceInfo.innerHTML='این پیوند را باز کن: <a target="_blank" rel="noopener noreferrer"></a><br>کد تأیید: <span class="code"></span><br><span class="small">پس از ورود و تأیید در Pollinations، این صفحه خودکار ادامه می‌دهد.</span>';
+    deviceInfo.querySelector('a').href=verifyUrl;
+    deviceInfo.querySelector('a').textContent=verifyUrl;
+    deviceInfo.querySelector('.code').textContent=data.user_code;
+    const deadline=Date.now()+Number(data.expires_in||1800)*1000;
+    let interval=Math.max(5,Number(data.interval||5));
+    while(Date.now()<deadline){
+      await new Promise(resolve=>setTimeout(resolve,interval*1000));
+      const pollResponse=await fetch('/api/auth/device/poll',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({flow_id:data.flow_id})
+      });
+      const poll=await pollResponse.json();
+      if(poll.status==='authorized'){
+        sessionToken=poll.session_token;
+        sessionStorage.setItem('aiTeamSession',sessionToken);
+        deviceInfo.textContent='اتصال موفق شد. حالا می‌توانی درخواست بفرستی.';
+        setConnected(true);
+        if(authWindow&&!authWindow.closed) authWindow.close();
+        return;
+      }
+      if(!pollResponse.ok) throw new Error(poll.detail||'خطا در تأیید حساب');
+      interval=Math.max(interval,Number(poll.interval||interval));
+    }
+    throw new Error('کد ورود منقضی شد؛ دوباره تلاش کن.');
+  }catch(error){
+    if(authWindow&&!authWindow.closed) authWindow.close();
+    deviceInfo.textContent='خطا: '+error.message;
+  }finally{
+    connectButton.disabled=false;
+  }
 });
+logoutButton.addEventListener('click',async()=>{
+  try{await fetch('/api/auth/logout',{method:'POST',headers:{'Authorization':'Bearer '+sessionToken}});}catch(e){}
+  sessionToken='';
+  sessionStorage.removeItem('aiTeamSession');
+  setConnected(false);
+  answerBox.textContent='اتصال قطع شد.';
+});
+sendButton.addEventListener('click',async()=>{
+  const message=messageBox.value.trim();
+  if(!sessionToken||!message)return;
+  sendButton.disabled=true;
+  answerBox.textContent='در حال اجرای مدیر مرکزی و متخصصان...';
+  try{
+    const response=await fetch('/api/chat',{
+      method:'POST',
+      headers:{'Content-Type':'application/json','Authorization':'Bearer '+sessionToken},
+      body:JSON.stringify({message})
+    });
+    const data=await response.json();
+    if(!response.ok) throw new Error(data.detail||('HTTP '+response.status));
+    answerBox.textContent=data.answer;
+  }catch(error){
+    answerBox.textContent='خطا: '+error.message;
+  }finally{
+    sendButton.disabled=false;
+  }
+});
+(async()=>{await refreshModels();await validateSession();})();
 </script>
 </body>
 </html>"""
+
 
 PROVIDER_REPOSITORIES = [
     {
@@ -580,10 +969,13 @@ def health() -> dict:
     return {
         "status": "ok",
         "service": "ai-team-cloud",
-        "version": "0.1.0",
+        "version": "0.2.0",
+        "chat_authentication": "Pollinations BYOP device authorization; no manually entered provider key",
+        "pollinations_device_flow_enabled": True,
         "api_token_configured": bool(API_TOKEN),
         "providers_configured": provider_configuration_status(),
-        "provider_fallback_order": configured_provider_names(),
+        "provider_fallback_order": [],
+        "paid_provider_fallbacks_enabled": False,
     }
 
 
@@ -617,12 +1009,22 @@ def chat(
     request: ChatRequest,
     authorization: Optional[str] = Header(default=None),
 ) -> ChatResponse:
-    require_auth(authorization)
+    user_api_key = pollinations_api_key(authorization)
+    if not user_api_key:
+        raise HTTPException(
+            status_code=401,
+            detail="Sign in with Pollinations first. No API key needs to be copied or pasted.",
+        )
 
-    if team is None:
+    selected_model = selected_zero_price_model()
+    if not selected_model:
         raise HTTPException(
             status_code=503,
-            detail="No provider credentials are configured. Add at least one supported provider key in Render Environment.",
+            detail=(
+                "No live Pollinations text model currently meets the strict free-only rule "
+                "(zero input price, zero output price, and tool-calling support). "
+                "No paid model or paid fallback was used."
+            ),
         )
 
     if not chat_lock.acquire(blocking=False):
@@ -632,27 +1034,34 @@ def chat(
         )
 
     try:
+        team = build_team(user_api_key)
+        if team is None:
+            raise HTTPException(
+                status_code=503,
+                detail="A verified zero-price tool-calling model is not currently available.",
+            )
+
         result = team.run(request.message)
         content = getattr(result, "content", None)
         if content is None or not str(content).strip():
             raise HTTPException(
                 status_code=502,
-                detail="The model returned an empty response. Check provider limits and server logs.",
+                detail="The model returned an empty response. Check Pollinations availability and account limits.",
             )
 
         return ChatResponse(
             answer=str(content),
             team="Central Manager",
             specialists=[item["name"] for item in SPECIALISTS],
-            providers_available=configured_provider_names(),
+            providers_available=[f"Pollinations: {selected_model} (catalog-listed zero-price model)"],
         )
     except HTTPException:
         raise
-    except Exception:
-        logger.exception("Team execution failed. Provider secrets are not logged by this application.")
+    except Exception as exc:
+        logger.error("Team execution failed (%s). Authorization credentials are not logged.", type(exc).__name__)
         raise HTTPException(
             status_code=502,
-            detail="Team execution failed. Check the service logs; secret values are not returned.",
+            detail="Team execution failed. Check service status and provider availability; secret values are not returned.",
         ) from None
     finally:
         chat_lock.release()
