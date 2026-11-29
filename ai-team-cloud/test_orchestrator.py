@@ -5,6 +5,15 @@ import main
 
 
 class AgentRoutingTests(unittest.TestCase):
+    def test_team_routing_does_not_spend_a_model_call_on_json_selection(self):
+        source = Path("main.py").read_text(encoding="utf-8")
+        team_source = source.split("def run_code_managed_team(", 1)[1].split(
+            "\\ndef session_token_from_header", 1
+        )[0]
+        self.assertIn("heuristic_specialist_selection(message)", team_source)
+        self.assertNotIn("router_prompt", team_source)
+        self.assertNotIn("router_answer", team_source)
+
     def test_parser_accepts_only_known_specialists_and_deduplicates(self):
         raw = (
             '{"specialists":["Security Auditor","unknown","Security Auditor",'
@@ -44,6 +53,12 @@ class AgentRoutingTests(unittest.TestCase):
         source = Path("main.py").read_text(encoding="utf-8")
         self.assertIn("def run_specialist", source)
         self.assertNotIn("tools=", source)
+
+    def test_model_response_supports_text_parts_and_logs_empty_metadata(self):
+        source = Path("main.py").read_text(encoding="utf-8")
+        self.assertIn("elif isinstance(content, list):", source)
+        self.assertIn("finish_reason=%s", source)
+        self.assertIn("content_type=%s", source)
 
 
 if __name__ == "__main__":
