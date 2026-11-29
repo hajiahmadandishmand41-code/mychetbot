@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 import main
 
@@ -40,8 +41,8 @@ class AgentRoutingTests(unittest.TestCase):
         self.assertFalse(hasattr(main, "selected_zero_price_model"))
 
     def test_no_specialist_requires_tool_calling(self):
-        self.assertIn("def run_specialist", open("main.py", encoding="utf-8").read())
-        source = open("main.py", encoding="utf-8").read()
+        source = Path("main.py").read_text(encoding="utf-8")
+        self.assertIn("def run_specialist", source)
         self.assertNotIn("tools=", source)
 
 
