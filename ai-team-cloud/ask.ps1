@@ -1,34 +1,95 @@
 param(
-    [string]$BaseUrl = $env:AI_TEAM_URL
+    [string]$BaseUrl = "https://ai-team-cloud.onrender.com"
 )
 
 $ErrorActionPreference = "Stop"
+$BaseUrl = $BaseUrl.Trim().TrimEnd("/")
+if (-not $BaseUrl.StartsWith("https://")) { throw "The service URL must begin with https://" }
 
-if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl = Read-Host "Enter the AI Team service URL (https://...onrender.com)"
+$SessionFile = Join-Path $env:LOCALAPPDATA "AI-Team\session.dpapi"
+
+function Save-LocalSessionToken([string]$Token) {
+    $folder = Split-Path $SessionFile
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $secure = ConvertTo-SecureString -String $Token -AsPlainText -Force
+    $protected = ConvertFrom-SecureString -SecureString $secure
+    Set-Content -Path $SessionFile -Value $protected -Encoding ascii
 }
 
-$BaseUrl = $BaseUrl.Trim().TrimEnd("/")
+function Read-LocalSessionToken {
+    if (-not (Test-Path $SessionFile)) { return $null }
+    try {
+        $protected = Get-Content -Path $SessionFile -Raw
+        $secure = ConvertTo-SecureString -String $protected
+        $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+    } catch {
+        Remove-Item $SessionFile -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+}
 
-if (-not $BaseUrl.StartsWith("https://")) {
-    throw "The service URL must begin with https://"
+function Connect-AITeam {
+    Write-Host "Starting secure Pollinations sign-in..." -ForegroundColor Cyan
+    $device = Invoke-RestMethod -Uri "$BaseUrl/api/auth/device/start" -Method Post -TimeoutSec 30
+    Write-Host ""
+    Write-Host "Open this page to approve access:" -ForegroundColor Yellow
+    Write-Host $device.verification_uri_complete
+    Write-Host "Verification code: $($device.user_code)" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Important: keep the spending budget at $0 and authorize text only. Do not select unlimited spending." -ForegroundColor Yellow
+    Start-Process $device.verification_uri_complete
+
+    $deadline = (Get-Date).AddSeconds([int]$device.expires_in)
+    $interval = [Math]::Max(5, [int]$device.interval)
+
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds $interval
+        $body = @{ flow_id = $device.flow_id } | ConvertTo-Json -Compress
+        $poll = Invoke-RestMethod -Uri "$BaseUrl/api/auth/device/poll" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 30
+
+        if ($poll.status -eq "authorized" -and -not [string]::IsNullOrWhiteSpace($poll.session_token)) {
+            Save-LocalSessionToken -Token $poll.session_token
+            Write-Host "Account connected. Session token saved with Windows encryption." -ForegroundColor Green
+            return $poll.session_token
+        }
+
+        if ($poll.status -eq "pending") {
+            $interval = [Math]::Max($interval, [int]$poll.interval)
+            Write-Host "Waiting for approval..." -ForegroundColor DarkGray
+            continue
+        }
+
+        throw "Unexpected sign-in response."
+    }
+
+    throw "Sign-in code expired. Run the script again."
+}
+
+$sessionToken = Read-LocalSessionToken
+$sessionValid = $false
+if (-not [string]::IsNullOrWhiteSpace($sessionToken)) {
+    try {
+        $check = Invoke-RestMethod -Uri "$BaseUrl/api/auth/session" -Method Get -Headers @{ Authorization = "Bearer $sessionToken" } -TimeoutSec 20
+        $sessionValid = [bool]$check.authenticated
+    } catch { $sessionValid = $false }
+}
+
+if (-not $sessionValid) {
+    Remove-Item $SessionFile -Force -ErrorAction SilentlyContinue
+    $sessionToken = Connect-AITeam
 }
 
 $message = Read-Host "Enter your task"
-if ([string]::IsNullOrWhiteSpace($message)) {
-    throw "Task cannot be empty."
-}
-
-$secureToken = Read-Host "AI Team access token" -AsSecureString
-$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
+if ([string]::IsNullOrWhiteSpace($message)) { throw "Task cannot be empty." }
 
 try {
-    $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
-    $headers = @{ Authorization = "Bearer $token" }
+    $headers = @{ Authorization = "Bearer $sessionToken" }
     $body = @{ message = $message } | ConvertTo-Json -Compress
+    Write-Host "Sending task to the cloud AI team..." -ForegroundColor Cyan
 
-    Write-Host "Sending task to the cloud team. The free service may need time to wake up..."
-    $result = Invoke-RestMethod -Uri "$BaseUrl/api/chat" -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 240
+    $result = Invoke-RestMethod -Uri "$BaseUrl/api/chat" -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 300
 
     $safeAnswer = [System.Net.WebUtility]::HtmlEncode([string]$result.answer)
     $page = @"
@@ -55,21 +116,12 @@ h2{color:#176b48}
     $output = Join-Path $HOME "AI-Team\response.html"
     New-Item -ItemType Directory -Path (Split-Path $output) -Force | Out-Null
     Set-Content -Path $output -Value $page -Encoding utf8
-    Write-Host "Response saved to: $output"
+    Write-Host "Response saved to: $output" -ForegroundColor Green
     Start-Process $output
 }
 catch {
     Write-Host ""
     Write-Host "Request failed:" -ForegroundColor Red
-    if ($_.ErrorDetails.Message) {
-        Write-Host $_.ErrorDetails.Message
-    } else {
-        Write-Host $_.Exception.Message
-    }
-}
-finally {
-    if ($ptr -ne [IntPtr]::Zero) {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-    }
-    $token = $null
+    if ($_.ErrorDetails.Message) { Write-Host $_.ErrorDetails.Message }
+    else { Write-Host $_.Exception.Message }
 }
