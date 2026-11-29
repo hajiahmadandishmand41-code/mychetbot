@@ -142,7 +142,7 @@ def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
                     "https://api.cloudflare.com/client/v4/accounts/"
                     f"{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
                 ),
-                max_completion_tokens=1200,
+                max_tokens=1200,
             ),
         )
 
@@ -153,7 +153,7 @@ def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
                 id=COHERE_MODEL,
                 api_key=COHERE_API_KEY,
                 base_url="https://api.cohere.ai/compatibility/v1",
-                max_completion_tokens=1200,
+                max_tokens=1200,
             ),
         )
 
@@ -165,7 +165,7 @@ def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
                 id=ZAI_MODEL,
                 api_key=ZAI_API_KEY,
                 base_url="https://api.z.ai/api/paas/v4",
-                max_completion_tokens=1200,
+                max_tokens=1200,
             ),
         )
 
@@ -177,7 +177,7 @@ def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
                 id=SAMBANOVA_MODEL,
                 api_key=SAMBANOVA_API_KEY,
                 base_url="https://api.sambanova.ai/v1",
-                max_completion_tokens=1200,
+                max_tokens=1200,
             ),
         )
 
@@ -195,7 +195,7 @@ def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
                 id=CUSTOM_LLM_MODEL,
                 api_key=CUSTOM_LLM_API_KEY,
                 base_url=CUSTOM_LLM_BASE_URL,
-                max_completion_tokens=1200,
+                max_tokens=1200,
             ),
         )
 
