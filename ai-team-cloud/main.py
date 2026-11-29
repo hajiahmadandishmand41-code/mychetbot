@@ -252,12 +252,21 @@ def _zero_price(pricing: dict[str, Any], names: tuple[str, ...]) -> bool:
 
 
 def _supports_tool_calling(model: dict[str, Any]) -> bool:
+    """Accept the catalog's documented tool capability shapes, fail closed otherwise."""
+    tools_flag = model.get("tools")
+    if tools_flag is True:
+        return True
+    if isinstance(tools_flag, dict) and tools_flag.get("enabled") is True:
+        return True
+
     capabilities = model.get("capabilities")
     if isinstance(capabilities, dict):
         return capabilities.get("tool_calling") is True
     if isinstance(capabilities, list):
         return "tool_calling" in capabilities
-    return model.get("tool_calling") is True
+    if model.get("tool_calling") is True:
+        return True
+    return False
 
 
 def discover_zero_price_tool_models(force_refresh: bool = False) -> list[str]:
@@ -907,38 +916,29 @@ footer{padding:18px 4px;color:#64748b;font-size:12px}
 مخازن GitHub فقط فهرست راهنما هستند و کلید API آماده ارائه نمی‌کنند. این سرور کلیدهای افشاشده را جمع‌آوری یا استفاده نمی‌کند. فقط کلیدهایی را در Render ذخیره کن که خودت از ارائه‌دهنده گرفته‌ای.
 </section>
 <section class="card" style="margin-bottom:18px">
-<h2>اتصال‌های واقعی پشتیبانی‌شده در سرور</h2>
-<p>ترتیب پیش‌فرض مسیریابی: OpenRouter ← Groq ← Cloudflare Workers AI ← Cohere Trial. در صورت شکست خطای قابل‌بازیابی از ارائه‌دهنده، Agno مدل پشتیبان بعدی را امتحان می‌کند.</p>
-<p>اتصال‌های Z.ai و SambaNova به دلیل احتمال مصرف اعتبار/هزینه، تا زمان فعال‌سازی صریح در تنظیمات Render خاموش هستند.</p>
-<p id="provider-status" class="note">در حال بررسی اینکه کدام کلیدها در Render تنظیم شده‌اند...</p>
+<h2>روش اتصال فعلی تیم</h2>
+<p>این نسخه از Pollinations با روش تأیید حساب (Device Authorization) استفاده می‌کند. در صفحهٔ اصلی روی «اتصال امن حساب هوش مصنوعی» بزن؛ لازم نیست API Key بسازی، کپی کنی یا در Render وارد کنی.</p>
+<p>هنگام تأیید حساب، بودجه را روی صفر دالر تنظیم کن و فقط دسترسی متن را بده. برنامه تنها مدل‌هایی را می‌پذیرد که فهرست زنده، قیمت ورودی و خروجی متن را دقیقاً صفر و پشتیبانی ابزار را تأیید کند.</p>
+<p id="provider-status" class="note">در حال بررسی مدل‌های رایگانِ واجد شرایط...</p>
 <div class="links">
-<a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">کلید OpenRouter</a> ·
-<a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">کلید Groq</a> ·
-<a href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare Workers AI</a> ·
-<a href="https://dashboard.cohere.com/api-keys" target="_blank" rel="noopener noreferrer">کلید آزمایشی Cohere</a>
+<a href="https://enter.pollinations.ai/" target="_blank" rel="noopener noreferrer">حساب Pollinations</a> ·
+<a href="https://gen.pollinations.ai/docs" target="_blank" rel="noopener noreferrer">مستندات رسمی و شرایط API</a> ·
+<a href="https://gen.pollinations.ai/text/models" target="_blank" rel="noopener noreferrer">فهرست زندهٔ مدل‌های متن</a>
 </div>
-<p class="small">نام متغیرهای Render: OPENROUTER_API_KEY، GROQ_API_KEY، CLOUDFLARE_API_TOKEN و CLOUDFLARE_ACCOUNT_ID، COHERE_API_KEY. مقدار کلیدها فقط باید داخل Render وارد شود.</p>
+<p class="small">کلید خصوصی پس از اجازهٔ صاحب حساب، فقط در حافظهٔ سرور نگهداری می‌شود و در GitHub یا متغیرهای Render ذخیره نمی‌شود. به دلیل استفاده از حافظهٔ موقت Render Free، پس از خواب یا راه‌اندازی دوباره باید اتصال حساب را دوباره تأیید کنی. هیچ مدل پولی به‌عنوان جایگزین استفاده نمی‌شود.</p>
 </section>
 <section class="grid">""" + items + """</section>
 <footer>پلن رایگان، دسترسی از کشور، محدودیت نرخ و قیمت‌ها ممکن است تغییر کنند. پیش از استفاده، مستندات رسمی ارائه‌دهنده را بررسی کن. داشتن چند مخزن به معنای داشتن چند منبع مستقل یا چند برابر شدن سهمیه نیست.</footer>
 </main>
 <script>
-fetch('/health').then(response=>response.json()).then(data=>{
- const configured=data.providers_configured||{};
- const labels={
-  openrouter:'OpenRouter',
-  groq:'Groq',
-  cloudflare_workers_ai:'Cloudflare Workers AI',
-  cohere_trial:'Cohere Trial',
-  zai_key_present_but_paid_opt_in_required:'Z.ai (paid opt-in)',
-  sambanova_key_present_but_billing_opt_in_required:'SambaNova (credits/billing opt-in)',
-  custom_openai_compatible:'Custom API'
- };
- const active=Object.entries(configured).filter(([key,value])=>value).map(([key])=>labels[key]||key);
- document.getElementById('provider-status').textContent=active.length
-  ? 'کلیدهای تنظیم‌شده در Render: '+active.join('، ')+'. اعتبار واقعی کلید و سهمیه هنوز آزمایش نشده است.'
-  : 'فعلاً هیچ کلید ارائه‌دهنده‌ای در Render شناسایی نشد. برای فعال‌سازی، کلید شخصی را در Environment وارد کن.';
-}).catch(()=>{document.getElementById('provider-status').textContent='وضعیت اتصال فعلاً قابل دریافت نیست.';});
+fetch('/api/free-models').then(async response=>{
+ const data=await response.json();
+ if(!response.ok) throw new Error('Model catalog unavailable');
+ const count=Number(data.count||0);
+ document.getElementById('provider-status').textContent=count
+  ? 'تعداد مدل‌های دارای قیمت صفر و پشتیبانی ابزار در فهرست زنده: '+count+'. این فقط کشف مدل است؛ پاسخ واقعی پس از ورود حساب آزمایش می‌شود.'
+  : 'در حال حاضر هیچ مدل متنی با قیمت ورودی و خروجی صفر و پشتیبانی ابزار در فهرست زنده تأیید نشد؛ برنامه مدل پولی را جایگزین نمی‌کند.';
+}).catch(()=>{document.getElementById('provider-status').textContent='فهرست مدل‌های زنده قابل دریافت نیست؛ بعداً دوباره بررسی کن.';});
 </script>
 </body></html>"""
 
@@ -957,13 +957,15 @@ def health() -> dict:
     return {
         "status": "ok",
         "service": "ai-team-cloud",
-        "version": "0.2.0",
-        "chat_authentication": "Pollinations BYOP device authorization; no manually entered provider key",
+        "version": "0.2.1",
+        "chat_authentication": "Pollinations BYOP device authorization",
+        "manual_provider_api_key_required": False,
         "pollinations_device_flow_enabled": True,
-        "api_token_configured": bool(API_TOKEN),
-        "providers_configured": provider_configuration_status(),
-        "provider_fallback_order": [],
+        "session_storage": "in-memory; sign in again after service restart or sleep",
+        "zero_price_tool_model_only": True,
+        "provider_fallback_order": ["Pollinations zero-price catalog models only"],
         "paid_provider_fallbacks_enabled": False,
+        "legacy_api_token_configured": bool(API_TOKEN),
     }
 
 
