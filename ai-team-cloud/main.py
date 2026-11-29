@@ -1,5 +1,6 @@
 import json
 import logging
+from collections import deque
 import os
 import re
 import secrets
@@ -26,6 +27,7 @@ OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
 # Fixed free-only router. Never read a paid model ID from an environment variable.
 OPENROUTER_MODEL = "openrouter/free"
 OPENROUTER_DAILY_CALL_LIMIT = 45
+OPENROUTER_CALLS_PER_MINUTE_LIMIT = 18
 MAX_MODEL_CALLS_PER_TASK = 5
 MAX_SPECIALISTS_PER_TASK = 3
 
@@ -41,6 +43,7 @@ quota_lock = threading.Lock()
 quota_day = datetime.now(timezone.utc).date().isoformat()
 quota_used = 0
 quota_reserved = 0
+minute_calls: deque[float] = deque()
 
 
 class ChatRequest(BaseModel):
@@ -139,8 +142,17 @@ def consume_task_slot(reservation: dict[str, Any]) -> None:
         _reset_quota_day_locked()
         if reservation.get("day") != quota_day:
             raise HTTPException(status_code=429, detail="Daily quota window changed. Please retry.")
+        now = time.monotonic()
+        while minute_calls and now - minute_calls[0] >= 60:
+            minute_calls.popleft()
+        if len(minute_calls) >= OPENROUTER_CALLS_PER_MINUTE_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="The app's per-minute safety limit was reached. Wait one minute; no paid fallback was attempted.",
+            )
         if reservation["used"] >= reservation["reserved"]:
             raise HTTPException(status_code=429, detail="Internal model-call budget exhausted.")
+        minute_calls.append(now)
         reservation["used"] += 1
         quota_used += 1
         quota_reserved = max(0, quota_reserved - 1)
@@ -560,6 +572,7 @@ def api_free_models() -> dict:
         ),
         "delegation": "Code-managed routing; model tool calling is not required.",
         "internal_daily_request_limit": OPENROUTER_DAILY_CALL_LIMIT,
+        "internal_per_minute_request_limit": OPENROUTER_CALLS_PER_MINUTE_LIMIT,
         "max_model_requests_per_task": MAX_MODEL_CALLS_PER_TASK,
         "paid_fallbacks_enabled": False,
     }
@@ -638,7 +651,7 @@ async function refreshModels(){
     providerConfigured=Boolean(data.provider_configured);
     freeModelCount=Number(data.count||0);
     modelStatus.textContent=providerConfigured
-      ? 'OpenRouter Free تنظیم شده است. واگذاری کار بین متخصصان در کد برنامه انجام می‌شود؛ سقف داخلی ۴۵ درخواست مدل در روز است.'
+      ? 'OpenRouter Free تنظیم شده است. واگذاری کار بین متخصصان در کد برنامه انجام می‌شود؛ سقف داخلی ۴۵ درخواست مدل در روز و ۱۸ درخواست در دقیقه است.'
       : 'کلید OpenRouter در سرور تنظیم نشده است. مدیر سرویس باید OPENROUTER_API_KEY را در Render اضافه کند؛ تا آن زمان هیچ درخواست مدلی ارسال نمی‌شود.';
   }catch(e){
     modelStatus.textContent='وضعیت OpenRouter قابل دریافت نیست؛ بعداً دوباره بررسی کن.';
@@ -948,6 +961,7 @@ def health() -> dict:
         "delegation": "code-managed; no model tool-calling requirement",
         "session_storage": "in-memory; sign in again after service restart or sleep",
         "internal_daily_request_limit": OPENROUTER_DAILY_CALL_LIMIT,
+        "internal_per_minute_request_limit": OPENROUTER_CALLS_PER_MINUTE_LIMIT,
         "paid_model_ids_sent": False,
         "paid_provider_fallbacks_enabled": False,
         "legacy_api_token_configured": bool(API_TOKEN),
@@ -969,6 +983,7 @@ def providers_status(authorization: Optional[str] = Header(default=None)) -> dic
         "delegation": "code-managed",
         "tool_calling_required": False,
         "daily_internal_request_limit": OPENROUTER_DAILY_CALL_LIMIT,
+        "per_minute_internal_request_limit": OPENROUTER_CALLS_PER_MINUTE_LIMIT,
         "requests_used_today": used,
         "requests_reserved": reserved,
         "paid_fallbacks_enabled": False,
