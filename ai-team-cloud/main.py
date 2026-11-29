@@ -4,13 +4,12 @@ import secrets
 import threading
 import time
 from decimal import Decimal, InvalidOperation
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import httpx
 
 from agno.agent import Agent
 from agno.models.openai import OpenAIChat
-from agno.models.openrouter import OpenRouter
 from agno.team import Team
 from agno.team.mode import TeamMode
 from fastapi import FastAPI, Header, HTTPException
@@ -21,27 +20,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("ai-team-cloud")
 
 APP_NAME = "AI Team Cloud"
-API_TOKEN = os.getenv("API_TOKEN", "")
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
-CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
-CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/zai-org/glm-4.7-flash")
-COHERE_API_KEY = os.getenv("COHERE_API_KEY", "")
-COHERE_MODEL = os.getenv("COHERE_MODEL", "command-a-plus-05-2026")
-ZAI_API_KEY = os.getenv("ZAI_API_KEY", "")
-ZAI_MODEL = os.getenv("ZAI_MODEL", "glm-4.6")
-ZAI_ENABLE_PAID = os.getenv("ZAI_ENABLE_PAID", "").lower() == "true"
-SAMBANOVA_API_KEY = os.getenv("SAMBANOVA_API_KEY", "")
-SAMBANOVA_MODEL = os.getenv("SAMBANOVA_MODEL", "GLM-5.3")
-SAMBANOVA_ENABLE_BILLING = os.getenv("SAMBANOVA_ENABLE_BILLING", "").lower() == "true"
-CUSTOM_LLM_API_KEY = os.getenv("CUSTOM_LLM_API_KEY", "")
-CUSTOM_LLM_BASE_URL = os.getenv("CUSTOM_LLM_BASE_URL", "")
-CUSTOM_LLM_MODEL = os.getenv("CUSTOM_LLM_MODEL", "")
-CUSTOM_LLM_NAME = os.getenv("CUSTOM_LLM_NAME", "Custom OpenAI-compatible")
-CUSTOM_LLM_ENABLE = os.getenv("CUSTOM_LLM_ENABLE", "").lower() == "true"
+API_TOKEN = os.getenv("API_TOKEN", "")  # Optional legacy access for protected admin/status endpoints.
 POLLINATIONS_MODELS_URL = "https://gen.pollinations.ai/text/models"
 POLLINATIONS_API_BASE_URL = "https://gen.pollinations.ai/v1"
 POLLINATIONS_MODEL = os.getenv("POLLINATIONS_MODEL", "").strip()
@@ -119,115 +98,6 @@ SPECIALISTS = [
         ],
     },
 ]
-
-
-def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
-    """Build only providers with explicitly configured credentials.
-
-    OpenAI-compatible providers use Agno's OpenAIChat adapter. Credentials are
-    read only from environment variables and are never returned by status APIs.
-    """
-    factories: dict[str, tuple[str, Callable[[], Any]]] = {}
-
-    if OPENROUTER_API_KEY:
-        factories["openrouter"] = (
-            "OpenRouter",
-            lambda: OpenRouter(
-                id=OPENROUTER_MODEL,
-                api_key=OPENROUTER_API_KEY,
-                max_tokens=1200,
-            ),
-        )
-
-    if GROQ_API_KEY:
-        from agno.models.groq import Groq
-
-        factories["groq"] = (
-            "Groq",
-            lambda: Groq(id=GROQ_MODEL, api_key=GROQ_API_KEY),
-        )
-
-    if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
-        factories["cloudflare"] = (
-            "Cloudflare Workers AI",
-            lambda: OpenAIChat(
-                id=CLOUDFLARE_MODEL,
-                api_key=CLOUDFLARE_API_TOKEN,
-                base_url=(
-                    "https://api.cloudflare.com/client/v4/accounts/"
-                    f"{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
-                ),
-                max_tokens=1200,
-            ),
-        )
-
-    if COHERE_API_KEY:
-        factories["cohere"] = (
-            "Cohere Trial",
-            lambda: OpenAIChat(
-                id=COHERE_MODEL,
-                api_key=COHERE_API_KEY,
-                base_url="https://api.cohere.ai/compatibility/v1",
-                max_tokens=1200,
-            ),
-        )
-
-    # Z.ai general API access can be metered/paid. Require an explicit opt-in.
-    if ZAI_API_KEY and ZAI_ENABLE_PAID:
-        factories["zai"] = (
-            "Z.ai (paid/plan access)",
-            lambda: OpenAIChat(
-                id=ZAI_MODEL,
-                api_key=ZAI_API_KEY,
-                base_url="https://api.z.ai/api/paas/v4",
-                max_tokens=1200,
-            ),
-        )
-
-    # SambaNova's free plan requires purchased credits for inference.
-    if SAMBANOVA_API_KEY and SAMBANOVA_ENABLE_BILLING:
-        factories["sambanova"] = (
-            "SambaNova (credits/billing enabled)",
-            lambda: OpenAIChat(
-                id=SAMBANOVA_MODEL,
-                api_key=SAMBANOVA_API_KEY,
-                base_url="https://api.sambanova.ai/v1",
-                max_tokens=1200,
-            ),
-        )
-
-    # Generic support for another provider listed in a repository.
-    # This is deliberately disabled unless explicitly enabled by the operator.
-    if (
-        CUSTOM_LLM_ENABLE
-        and CUSTOM_LLM_API_KEY
-        and CUSTOM_LLM_BASE_URL.startswith("https://")
-        and CUSTOM_LLM_MODEL
-    ):
-        factories["custom"] = (
-            CUSTOM_LLM_NAME,
-            lambda: OpenAIChat(
-                id=CUSTOM_LLM_MODEL,
-                api_key=CUSTOM_LLM_API_KEY,
-                base_url=CUSTOM_LLM_BASE_URL,
-                max_tokens=1200,
-            ),
-        )
-
-    requested_order = [
-        item.strip().lower()
-        for item in AI_PROVIDER_ORDER.split(",")
-        if item.strip()
-    ]
-    ordered = {
-        key: factories[key]
-        for key in requested_order
-        if key in factories
-    }
-    for key, value in factories.items():
-        if key not in ordered:
-            ordered[key] = value
-    return ordered
 
 
 def _records_from_catalog(payload: Any) -> list[dict[str, Any]]:
@@ -972,15 +842,16 @@ def health() -> dict:
 @app.get("/api/providers/status")
 def providers_status(authorization: Optional[str] = Header(default=None)) -> dict:
     require_auth(authorization)
+    models = discover_zero_price_tool_models()
     return {
-        "configured": provider_configuration_status(),
-        "fallback_order": configured_provider_names(),
-        "note": (
-            "Configured means credentials are present; it does not prove that the "
-            "provider key is valid, the account is eligible, or quota remains."
-        ),
+        "provider": "Pollinations BYOP",
+        "device_flow_enabled": True,
+        "manual_provider_api_key_required": False,
+        "zero_price_tool_models": models,
+        "zero_price_tool_model_count": len(models),
+        "paid_fallbacks_enabled": False,
+        "session_storage": "in-memory; sign in again after service restart or sleep",
     }
-
 
 @app.get("/api/agents")
 def agents(authorization: Optional[str] = Header(default=None)) -> dict:
