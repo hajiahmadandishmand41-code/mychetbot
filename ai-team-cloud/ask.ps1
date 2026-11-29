@@ -38,7 +38,7 @@ function Connect-AITeam {
     Write-Host $device.verification_uri_complete
     Write-Host "Verification code: $($device.user_code)" -ForegroundColor Green
     Write-Host ""
-    Write-Host "Important: keep the spending budget at $0 and authorize text only. Do not select unlimited spending." -ForegroundColor Yellow
+    Write-Host 'Important: keep the spending budget at $0 and authorize text only. Do not select unlimited spending.' -ForegroundColor Yellow
     Start-Process $device.verification_uri_complete
 
     $deadline = (Get-Date).AddSeconds([int]$device.expires_in)
