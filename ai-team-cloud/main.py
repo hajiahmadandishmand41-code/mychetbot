@@ -428,6 +428,13 @@ class DevicePollRequest(BaseModel):
     flow_id: str = Field(min_length=16, max_length=128)
 
 
+app = FastAPI(
+    title=APP_NAME,
+    version="0.2.0",
+    description="A cloud-hosted Agno team with five specialists and Pollinations BYOP sign-in.",
+)
+
+
 @app.post("/api/auth/device/start")
 async def start_pollinations_device_flow() -> dict:
     """Start Pollinations BYOP device authorization without asking for an API key."""
@@ -569,25 +576,6 @@ def api_free_models() -> dict:
         "selection_policy": "Only models whose live catalog input and output text-token prices are both exactly zero and whose catalog declares tool-calling support.",
         "paid_fallbacks_enabled": False,
     }
-
-
-app = FastAPI(
-    title=APP_NAME,
-    version="0.1.0",
-    description="A protected, cloud-hosted Agno team with five specialist agents.",
-)
-
-
-def require_auth(authorization: Optional[str]) -> None:
-    supplied = session_token_from_header(authorization)
-    if API_TOKEN and supplied and secrets.compare_digest(API_TOKEN, supplied):
-        return
-    if active_session(supplied):
-        return
-    raise HTTPException(
-        status_code=401,
-        detail="Session missing or expired. Connect your Pollinations account again.",
-    )
 
 
 @app.get("/", response_class=HTMLResponse)
