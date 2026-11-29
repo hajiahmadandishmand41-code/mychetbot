@@ -196,6 +196,7 @@ button{background:#176b48;color:white;border:0;padding:12px 22px;border-radius:1
 <button id="send">ارسال به مدیر مرکزی</button>
 <div id="answer">پاسخ اینجا نمایش داده می‌شود.</div>
 <p class="small">این نسخه فعلاً ابزار اجرای فرمان، تغییر فایل یا دسترسی به حساب‌های خارجی ندارد.</p>
+<p><a href="/providers">مشاهده فهرست ۸ مخزن راهنمای API رایگان</a></p>
 </main>
 <script>
 const send=document.getElementById('send');
@@ -216,6 +217,183 @@ send.addEventListener('click',async()=>{
 </script>
 </body>
 </html>"""
+
+PROVIDER_REPOSITORIES = [
+    {
+        "name": "devanasolver / awesome-free-llm-apis",
+        "url": "https://github.com/devanasolver/awesome-free-llm-apis",
+        "kind": "فهرست گزینش‌شده",
+        "description": "فهرست پلن‌های رایگان دائمی، گزینه‌های freemium و اعتبارهای آزمایشی؛ README اعلام کرده در ۱۸ اکتبر ۲۰۲۶ اسناد رسمی را بررسی کرده است.",
+        "note": "مخزن تصریح می‌کند که هیچ API Key منتشر نمی‌کند."
+    },
+    {
+        "name": "mnfst / awesome-free-llm-apis",
+        "url": "https://github.com/mnfst/awesome-free-llm-apis",
+        "kind": "فهرست API متنی",
+        "description": "فهرست ارائه‌دهندگان مدل‌های زبانی با پلن رایگان دائمی؛ لینک هر ارائه‌دهنده به صفحه رسمی دریافت کلید اشاره می‌کند.",
+        "note": "اطلاعات پلن و سهمیه را قبل از استفاده در وب‌سایت ارائه‌دهنده دوباره بررسی کنید."
+    },
+    {
+        "name": "pacocartones / free-llm-api-hub",
+        "url": "https://github.com/pacocartones/free-llm-api-hub",
+        "kind": "هاب تجمیع‌کننده",
+        "description": "کاتالوگ APIهای مدل‌های زبانی و مدل‌های دیگر؛ README در ۲۹ نوامبر ۲۰۲۶ از ۹۵ ارائه‌دهنده و بررسی منبع‌محور صحبت می‌کند.",
+        "note": "عدد و سهمیه‌ها ادعای README هستند و باید در اسناد رسمی ارائه‌دهنده تأیید شوند."
+    },
+    {
+        "name": "mvalentsev / awesome-free-ai-coding",
+        "url": "https://github.com/mvalentsev/awesome-free-ai-coding",
+        "kind": "ابزارهای کدنویسی AI",
+        "description": "فهرست پیشنهادهای رایگان برای ابزارهای کدنویسی هوش مصنوعی، مدل‌ها و سرویس‌های سازگار با API؛ README تاریخ‌های بررسی از ۱۶ نوامبر ۲۰۲۶ به بعد را نشان می‌دهد.",
+        "note": "همه موارد این مخزن API عمومی برای اتصال مستقیم به Agno نیستند."
+    },
+    {
+        "name": "open-free-llm-api / awesome-freellm-apis",
+        "url": "https://github.com/open-free-llm-api/awesome-freellm-apis",
+        "kind": "دایرکتوری مدل‌ها",
+        "description": "دایرکتوری مدل‌های رایگان با صفحه مرور مدل‌ها، playground و ابزار ساخت تنظیمات اتصال در freellm.net؛ README بیش از ۲۹۳ مدل/API از ۲۳ ارائه‌دهنده را ادعا می‌کند.",
+        "note": "آمار کاتالوگ تغییر می‌کند؛ کلید فقط از وب‌سایت رسمی ارائه‌دهنده ساخته شود."
+    },
+    {
+        "name": "golapkamal / awesome-free-llm-apis",
+        "url": "https://github.com/golapkamal/awesome-free-llm-apis",
+        "kind": "نسخه هم‌خانواده freellm.net",
+        "description": "README از همان ساختار freellm.net و ابزارهای مرور مدل و تنظیمات اتصال استفاده می‌کند؛ آمار اعلام‌شده با نسخه‌های دیگر یکسان نیست.",
+        "note": "آن را منبع مستقل از مخزن شماره ۵ حساب نکنید؛ آمار ۴۹۰+ و ۳۱ ارائه‌دهنده، ادعای README همین مخزن است."
+    },
+    {
+        "name": "KALIandtherobot / awesome-free-llm-apis",
+        "url": "https://github.com/KALIandtherobot/awesome-free-llm-apis",
+        "kind": "نسخه هم‌خانواده freellm.net",
+        "description": "فهرست مشابه با پیوند به freellm.net؛ README آن ۱۲۹+ API و ۱۷ ارائه‌دهنده را ذکر می‌کند.",
+        "note": "آخرین تاریخ به‌روزرسانی درج‌شده در README برابر ۱۴ مه ۲۰۲۶ است؛ نسبت به امروز قدیمی‌تر است."
+    },
+    {
+        "name": "ngwilson72-spec / awesome-freellm-apis",
+        "url": "https://github.com/ngwilson72-spec/awesome-freellm-apis",
+        "kind": "نسخه هم‌خانواده freellm.net",
+        "description": "ساختار و پیوندهای freellm.net را دارد؛ README آن ۴۲۴+ API از ۳۰ ارائه‌دهنده را ادعا می‌کند.",
+        "note": "با نسخه‌های دیگر هم‌پوشانی دارد و آمار README را نباید سهمیه تضمین‌شده دانست."
+    }
+]
+
+
+@app.get("/providers", response_class=HTMLResponse)
+def providers() -> str:
+    cards = [
+        (
+            "devanasolver / awesome-free-llm-apis",
+            "https://github.com/devanasolver/awesome-free-llm-apis",
+            "فهرست گزینش‌شده",
+            "پلن‌های رایگان دائمی، freemium و اعتبارهای آزمایشی؛ اعلام بررسی اسناد رسمی در ۱۸ اکتبر ۲۰۲۶.",
+            "مخزن می‌گوید هیچ API Key منتشر نمی‌کند."
+        ),
+        (
+            "mnfst / awesome-free-llm-apis",
+            "https://github.com/mnfst/awesome-free-llm-apis",
+            "فهرست API متنی",
+            "ارائه‌دهندگان دارای پلن رایگان دائمی و لینک صفحات رسمی ساخت کلید.",
+            "محدودیت هر پلن را در سایت اصلی بررسی کنید."
+        ),
+        (
+            "pacocartones / free-llm-api-hub",
+            "https://github.com/pacocartones/free-llm-api-hub",
+            "هاب تجمیع‌کننده",
+            "کاتالوگ API؛ README در ۲۹ نوامبر ۲۰۲۶ از ۹۵ ارائه‌دهنده و بررسی منبع‌محور خبر می‌دهد.",
+            "آمار README است، نه تضمین سهمیه."
+        ),
+        (
+            "mvalentsev / awesome-free-ai-coding",
+            "https://github.com/mvalentsev/awesome-free-ai-coding",
+            "ابزارهای کدنویسی AI",
+            "پیشنهادهای رایگان ابزارهای کدنویسی، مدل‌ها و سرویس‌های API.",
+            "همه پیشنهادها API قابل اتصال به Agno نیستند."
+        ),
+        (
+            "open-free-llm-api / awesome-freellm-apis",
+            "https://github.com/open-free-llm-api/awesome-freellm-apis",
+            "دایرکتوری مدل‌ها",
+            "فهرست freellm.net با مرور مدل‌ها، playground و سازنده تنظیمات اتصال.",
+            "README ادعای ۲۹۳+ مدل/API از ۲۳ ارائه‌دهنده دارد."
+        ),
+        (
+            "golapkamal / awesome-free-llm-apis",
+            "https://github.com/golapkamal/awesome-free-llm-apis",
+            "نسخه هم‌خانواده freellm.net",
+            "ساختار و ابزارهای مشابه freellm.net؛ آمار متفاوت با نسخه‌های دیگر.",
+            "منبع مستقل از شماره ۵ محسوب نشود."
+        ),
+        (
+            "KALIandtherobot / awesome-free-llm-apis",
+            "https://github.com/KALIandtherobot/awesome-free-llm-apis",
+            "نسخه هم‌خانواده freellm.net",
+            "README از ۱۲۹+ API و ۱۷ ارائه‌دهنده نام می‌برد.",
+            "تاریخ به‌روزرسانی درج‌شده: ۱۴ مه ۲۰۲۶."
+        ),
+        (
+            "ngwilson72-spec / awesome-freellm-apis",
+            "https://github.com/ngwilson72-spec/awesome-freellm-apis",
+            "نسخه هم‌خانواده freellm.net",
+            "ساختار مشابه freellm.net؛ README از ۴۲۴+ API و ۳۰ ارائه‌دهنده می‌گوید.",
+            "با نسخه‌های دیگر هم‌پوشانی دارد."
+        ),
+    ]
+    items = ""
+    for name, url, kind, description, note in cards:
+        items += (
+            f'<article class="card"><div class="tag">{kind}</div>'
+            f'<h2>{name}</h2><p>{description}</p>'
+            f'<p class="note">{note}</p>'
+            f'<a href="{url}" target="_blank" rel="noopener noreferrer">بازکردن مخزن در GitHub ↗</a></article>'
+        )
+
+    return """<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>منابع API رایگان | AI Team Cloud</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:#f3f5f7;color:#18212b;font-family:Tahoma,Arial,sans-serif;line-height:2}
+main{max-width:1050px;margin:20px auto}
+header,.warning,.card{background:#fff;border:1px solid #e1e7eb;border-radius:16px;padding:20px}
+header{margin-bottom:16px}
+h1{font-size:25px;color:#176b48;margin:0 0 8px}
+h2{font-size:17px;margin:8px 0}
+p{margin:6px 0;color:#52606d}
+.warning{border-right:5px solid #bd7b22;margin-bottom:18px;background:#fffaf0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.card{display:flex;flex-direction:column;align-items:flex-start}
+.card a{margin-top:auto;color:#176b48;font-weight:bold;text-decoration:none;padding-top:10px}
+.tag{font-size:12px;background:#edf5f0;color:#176b48;padding:2px 10px;border-radius:20px}
+.note{font-size:13px;color:#8a5b18;background:#fff8e9;padding:8px 10px;border-radius:8px}
+.toplink{color:#176b48;text-decoration:none}
+footer{padding:18px 4px;color:#64748b;font-size:12px}
+</style>
+</head>
+<body><main>
+<header>
+<h1>هشت مخزن راهنمای API هوش مصنوعی</h1>
+<p>این صفحه فقط کاتالوگ منابع عمومی GitHub است؛ هیچ کلید API در آن ذخیره یا استخراج نمی‌شود.</p>
+<a class="toplink" href="/">بازگشت به صفحه اصلی تیم</a>
+</header>
+<section class="warning">
+<strong>هشدار امنیتی:</strong>
+کلیدهایی که در فایل‌های عمومی GitHub پیدا می‌شوند ممکن است افشاشده، مسدودشده یا متعلق به دیگران باشند. این سامانه آن‌ها را جمع‌آوری یا استفاده نمی‌کند. برای هر ارائه‌دهنده، حساب خودت را بساز و کلید شخصی را فقط در Environment سرویس Render وارد کن.
+</section>
+<section class="grid">""" + items + """</section>
+<footer>پلن رایگان، دسترسی از کشور، محدودیت نرخ و قیمت‌ها ممکن است تغییر کنند. پیش از استفاده، مستندات رسمی ارائه‌دهنده را بررسی کن. داشتن چند مخزن به معنای داشتن چند منبع مستقل یا چند برابر شدن سهمیه نیست.</footer>
+</main></body></html>"""
+
+
+@app.get("/api/providers")
+def api_providers() -> dict:
+    return {
+        "items": PROVIDER_REPOSITORIES,
+        "warning": "Repository links only. No public or leaked API keys are collected or stored."
+    }
+
 
 
 @app.get("/health")
