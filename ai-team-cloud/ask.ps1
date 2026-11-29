@@ -31,14 +31,14 @@ function Read-LocalSessionToken {
 }
 
 function Connect-AITeam {
-    Write-Host "Starting secure Pollinations sign-in..." -ForegroundColor Cyan
+    Write-Host "Starting app-session sign-in..." -ForegroundColor Cyan
     $device = Invoke-RestMethod -Uri "$BaseUrl/api/auth/device/start" -Method Post -TimeoutSec 30
     Write-Host ""
     Write-Host "Open this page to approve access:" -ForegroundColor Yellow
     Write-Host $device.verification_uri_complete
     Write-Host "Verification code: $($device.user_code)" -ForegroundColor Green
     Write-Host ""
-    Write-Host 'Important: keep the spending budget at $0 and authorize text only. Do not select unlimited spending.' -ForegroundColor Yellow
+    Write-Host "This sign-in only opens an app session. Model calls use the OpenRouter Free route; Pollinations inference is not used." -ForegroundColor Yellow
     Start-Process $device.verification_uri_complete
 
     $deadline = (Get-Date).AddSeconds([int]$device.expires_in)
@@ -51,7 +51,7 @@ function Connect-AITeam {
 
         if ($poll.status -eq "authorized" -and -not [string]::IsNullOrWhiteSpace($poll.session_token)) {
             Save-LocalSessionToken -Token $poll.session_token
-            Write-Host "Account connected. Session token saved with Windows encryption." -ForegroundColor Green
+            Write-Host "App session connected. Session token saved with Windows encryption." -ForegroundColor Green
             return $poll.session_token
         }
 
@@ -65,6 +65,11 @@ function Connect-AITeam {
     }
 
     throw "Sign-in code expired. Run the script again."
+}
+
+$status = Invoke-RestMethod -Uri "$BaseUrl/api/free-models" -TimeoutSec 20
+if (-not $status.provider_configured) {
+    throw "OpenRouter is not configured on the cloud service. The administrator must add OPENROUTER_API_KEY in Render. No model request was sent."
 }
 
 $sessionToken = Read-LocalSessionToken
@@ -81,6 +86,7 @@ if (-not $sessionValid) {
     $sessionToken = Connect-AITeam
 }
 
+Write-Host "Enter your task now. Do not enter the device verification code as the task." -ForegroundColor Yellow
 $message = Read-Host "Enter your task"
 if ([string]::IsNullOrWhiteSpace($message)) { throw "Task cannot be empty." }
 

@@ -1,43 +1,49 @@
+import json
 import logging
+from collections import deque
 import os
+import re
 import secrets
 import threading
 import time
-from decimal import Decimal, InvalidOperation
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
-
-from agno.agent import Agent
-from agno.models.openai import OpenAIChat
-from agno.team import Team
-from agno.team.mode import TeamMode
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
+from openai import OpenAI
+from openai import APIError, APIConnectionError, RateLimitError
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("ai-team-cloud")
 
 APP_NAME = "AI Team Cloud"
-API_TOKEN = os.getenv("API_TOKEN", "")  # Optional legacy access for protected admin/status endpoints.
-POLLINATIONS_MODELS_URL = "https://gen.pollinations.ai/text/models"
-POLLINATIONS_API_BASE_URL = "https://gen.pollinations.ai/v1"
-POLLINATIONS_MODEL = os.getenv("POLLINATIONS_MODEL", "").strip()
+API_TOKEN = os.getenv("API_TOKEN", "").strip()
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
+# Fixed free-only router. Never read a paid model ID from an environment variable.
+OPENROUTER_MODEL = "openrouter/free"
+OPENROUTER_DAILY_CALL_LIMIT = 45
+OPENROUTER_CALLS_PER_MINUTE_LIMIT = 18
+MAX_MODEL_CALLS_PER_TASK = 5
+MAX_SPECIALISTS_PER_TASK = 3
+
 POLLINATIONS_DEVICE_CODE_URL = "https://enter.pollinations.ai/api/device/code"
 POLLINATIONS_DEVICE_TOKEN_URL = "https://enter.pollinations.ai/api/device/token"
-AI_PROVIDER_ORDER = os.getenv(
-    "AI_PROVIDER_ORDER",
-    "openrouter,groq,cloudflare,cohere,zai,sambanova,custom",
-)
 
 chat_lock = threading.Lock()
 auth_lock = threading.RLock()
 pending_devices: dict[str, dict[str, Any]] = {}
 authorized_sessions: dict[str, dict[str, Any]] = {}
-FREE_MODEL_CACHE_SECONDS = 300
-free_model_cache: list[str] = []
-free_model_cache_at = 0.0
+
+quota_lock = threading.Lock()
+quota_day = datetime.now(timezone.utc).date().isoformat()
+quota_used = 0
+quota_reserved = 0
+minute_calls: deque[float] = deque()
 
 
 class ChatRequest(BaseModel):
@@ -100,163 +106,278 @@ SPECIALISTS = [
 ]
 
 
-def _records_from_catalog(payload: Any) -> list[dict[str, Any]]:
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if isinstance(payload, dict):
-        for key in ("data", "models", "items"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return [item for item in value if isinstance(item, dict)]
-    return []
+def _reset_quota_day_locked() -> None:
+    """Reset the in-memory safety counter at UTC midnight."""
+    global quota_day, quota_used, quota_reserved
+    today = datetime.now(timezone.utc).date().isoformat()
+    if today != quota_day:
+        quota_day = today
+        quota_used = 0
+        quota_reserved = 0
 
 
-def _zero_price(pricing: dict[str, Any], names: tuple[str, ...]) -> bool:
-    for name in names:
-        if name in pricing:
-            try:
-                return Decimal(str(pricing[name])) == 0
-            except (InvalidOperation, TypeError, ValueError):
-                return False
-    return False
-
-
-def _supports_tool_calling(model: dict[str, Any]) -> bool:
-    """Accept the catalog's documented tool capability shapes, fail closed otherwise."""
-    tools_flag = model.get("tools")
-    if tools_flag is True:
-        return True
-    if isinstance(tools_flag, dict) and tools_flag.get("enabled") is True:
-        return True
-
-    capabilities = model.get("capabilities")
-    if isinstance(capabilities, dict):
-        return capabilities.get("tool_calling") is True
-    if isinstance(capabilities, list):
-        return "tool_calling" in capabilities
-    if model.get("tool_calling") is True:
-        return True
-    return False
-
-
-def discover_zero_price_tool_models(force_refresh: bool = False) -> list[str]:
-    """Fail closed: only use catalog-listed text models with zero input/output price
-    and declared tool-calling support. Never infer that a missing price is free.
-    """
-    global free_model_cache, free_model_cache_at
-    now = time.monotonic()
-    with auth_lock:
-        if (
-            not force_refresh
-            and free_model_cache_at
-            and now - free_model_cache_at < FREE_MODEL_CACHE_SECONDS
-        ):
-            return list(free_model_cache)
-
-    try:
-        response = httpx.get(POLLINATIONS_MODELS_URL, timeout=12.0)
-        response.raise_for_status()
-        records = _records_from_catalog(response.json())
-        candidates: list[str] = []
-        for record in records:
-            model_id = record.get("id") or record.get("model") or record.get("name")
-            if not isinstance(model_id, str) or not model_id.strip():
-                continue
-            pricing = record.get("pricing")
-            if not isinstance(pricing, dict):
-                pricing = record
-            prompt_is_free = _zero_price(
-                pricing,
-                ("promptTextTokens", "prompt_text_tokens", "inputTextTokens"),
+def reserve_task_budget(max_calls: int = MAX_MODEL_CALLS_PER_TASK) -> dict[str, Any]:
+    """Reserve enough of the daily free-tier budget before starting a task."""
+    global quota_reserved
+    with quota_lock:
+        _reset_quota_day_locked()
+        if quota_used + quota_reserved + max_calls > OPENROUTER_DAILY_CALL_LIMIT:
+            remaining = max(0, OPENROUTER_DAILY_CALL_LIMIT - quota_used - quota_reserved)
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Daily safety limit reached. The app allows at most "
+                    f"{OPENROUTER_DAILY_CALL_LIMIT} model requests per UTC day and "
+                    f"reserves up to {max_calls} per task. Remaining request slots: {remaining}."
+                ),
             )
-            completion_is_free = _zero_price(
-                pricing,
-                ("completionTextTokens", "completion_text_tokens", "outputTextTokens"),
+        quota_reserved += max_calls
+        return {"day": quota_day, "reserved": max_calls, "used": 0}
+
+
+def consume_task_slot(reservation: dict[str, Any]) -> None:
+    """Count every outbound attempt conservatively, including failed attempts."""
+    global quota_used, quota_reserved
+    with quota_lock:
+        _reset_quota_day_locked()
+        if reservation.get("day") != quota_day:
+            raise HTTPException(status_code=429, detail="Daily quota window changed. Please retry.")
+        now = time.monotonic()
+        while minute_calls and now - minute_calls[0] >= 60:
+            minute_calls.popleft()
+        if len(minute_calls) >= OPENROUTER_CALLS_PER_MINUTE_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="The app's per-minute safety limit was reached. Wait one minute; no paid fallback was attempted.",
             )
-            if prompt_is_free and completion_is_free and _supports_tool_calling(record):
-                candidates.append(model_id.strip())
-
-        candidates = sorted(set(candidates))
-        with auth_lock:
-            free_model_cache = candidates
-            free_model_cache_at = time.monotonic()
-        return list(candidates)
-    except Exception as exc:
-        logger.warning("Could not refresh Pollinations model catalog (%s).", type(exc).__name__)
-        with auth_lock:
-            return list(free_model_cache)
+        if reservation["used"] >= reservation["reserved"]:
+            raise HTTPException(status_code=429, detail="Internal model-call budget exhausted.")
+        minute_calls.append(now)
+        reservation["used"] += 1
+        quota_used += 1
+        quota_reserved = max(0, quota_reserved - 1)
 
 
-def selected_zero_price_model() -> Optional[str]:
-    models = discover_zero_price_tool_models()
-    if POLLINATIONS_MODEL:
-        return POLLINATIONS_MODEL if POLLINATIONS_MODEL in models else None
-    return models[0] if models else None
+def release_unused_task_slots(reservation: Optional[dict[str, Any]]) -> None:
+    global quota_reserved
+    if not reservation:
+        return
+    unused = max(0, int(reservation.get("reserved", 0)) - int(reservation.get("used", 0)))
+    with quota_lock:
+        _reset_quota_day_locked()
+        if reservation.get("day") == quota_day:
+            quota_reserved = max(0, quota_reserved - unused)
 
 
-def make_provider_models(user_api_key: Optional[str] = None) -> list[tuple[str, Any]]:
-    """Build only a Pollinations model explicitly authorized by the current user.
-
-    No environment-configured provider is used as a fallback here. This keeps a
-    zero-budget session from silently falling through to a billable provider.
-    """
-    if not user_api_key:
-        return []
-
-    model_id = selected_zero_price_model()
-    if not model_id:
-        return []
-
-    model = OpenAIChat(
-        id=model_id,
-        api_key=user_api_key,
-        base_url=POLLINATIONS_API_BASE_URL,
-        max_tokens=1200,
-    )
-    return [("Pollinations (zero-price text model)", model)]
-
-
-def build_team(user_api_key: Optional[str] = None) -> Optional[Team]:
-    team_models = make_provider_models(user_api_key)
-    if not team_models:
-        return None
-
-    members = []
-    for specialist in SPECIALISTS:
-        member_models = make_provider_models(user_api_key)
-        members.append(
-            Agent(
-                name=specialist["name"],
-                role=specialist["role"],
-                model=member_models[0][1],
-                fallback_models=[],
-                instructions=specialist["instructions"],
-                markdown=True,
-            )
+def build_openrouter_client() -> OpenAI:
+    if not OPENROUTER_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The cloud service has no OPENROUTER_API_KEY configured. "
+                "Add an OpenRouter API key to the Render service environment. "
+                "No model request was sent."
+            ),
         )
-
-    return Team(
-        name="Central Manager",
-        mode=TeamMode.coordinate,
-        model=team_models[0][1],
-        fallback_models=[],
-        members=members,
-        instructions=[
-            "You are the central manager of a five-specialist AI team.",
-            "Always answer in Persian (Dari), unless the user requests another language.",
-            "Analyze the request, delegate only to relevant specialists, and synthesize their findings.",
-            "Be accurate, practical, and direct. Clearly state uncertainty and missing information.",
-            "Separate verified facts, assumptions, and recommendations.",
-            "You currently have no browser, shell, filesystem, GitHub, or cloud-account tools.",
-            "Never claim to browse, execute commands, read files, change repositories, deploy services, or perform external actions.",
-            "For operations that could delete data, spend money, expose secrets, or affect production, require explicit human approval.",
-            "Do not ask the user to paste API keys, passwords, or private tokens into chat.",
-            "Use concise Markdown and provide step-by-step commands when useful.",
-            "The model is selected only from the live Pollinations text catalog when both input and output token prices are exactly zero and tool calling is enabled.",
-        ],
-        markdown=True,
-        show_members_responses=False,
+    return OpenAI(
+        api_key=OPENROUTER_API_KEY,
+        base_url=OPENROUTER_API_BASE_URL,
+        timeout=55.0,
+        max_retries=0,
+        default_headers={
+            "HTTP-Referer": "https://ai-team-cloud.onrender.com",
+            "X-Title": "AI Team Cloud",
+        },
     )
+
+
+def call_free_model(
+    client: OpenAI,
+    reservation: dict[str, Any],
+    messages: list[dict[str, str]],
+    max_tokens: int,
+) -> str:
+    """Call only OpenRouter's documented free-model router; no paid model ID is accepted."""
+    consume_task_slot(reservation)
+    response = client.chat.completions.create(
+        model=OPENROUTER_MODEL,
+        messages=messages,
+        max_tokens=max_tokens,
+    )
+    content = response.choices[0].message.content
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("The free model returned an empty response.")
+    return content.strip()
+
+
+def heuristic_specialist_selection(message: str) -> list[str]:
+    """Safe deterministic routing fallback if the model's JSON plan is malformed."""
+    text = message.casefold()
+    groups = {
+        "Research Analyst": (
+            "تحقیق", "منبع", "مقاله", "مقایسه", "تحلیل", "اطلاعات", "پژوهش",
+            "research", "source", "compare", "latest", "current",
+        ),
+        "Software Architect": (
+            "معماری", "طراحی سیستم", "ساختار", "api", "پایگاه داده", "دیتابیس",
+            "architecture", "database", "design", "system",
+        ),
+        "Programmer": (
+            "کد", "برنامه", "پایتون", "پاورشل", "باگ", "خطا", "اسکریپت",
+            "code", "program", "python", "powershell", "bug", "script",
+        ),
+        "Security Auditor": (
+            "امنیت", "هک", "آسیب‌پذیری", "رمز", "توکن", "کلید", "security",
+            "hack", "vulnerability", "secret", "token", "audit",
+        ),
+        "Quality Engineer": (
+            "تست", "آزمایش", "بررسی", "بازبینی", "کیفیت", "خطایابی",
+            "test", "review", "quality", "debug", "verify",
+        ),
+    }
+    selected = [
+        name for name, keywords in groups.items()
+        if any(keyword in text for keyword in keywords)
+    ]
+    if not selected:
+        selected = ["Research Analyst", "Quality Engineer"]
+    return selected[:MAX_SPECIALISTS_PER_TASK]
+
+
+def parse_specialist_selection(raw: str) -> list[str]:
+    """Accept only known specialist names; ignore arbitrary model-supplied values."""
+    candidates: list[str] = []
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if not match:
+            return []
+        try:
+            payload = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return []
+    if isinstance(payload, dict) and isinstance(payload.get("specialists"), list):
+        allowed = {item["name"] for item in SPECIALISTS}
+        candidates = [
+            item for item in payload["specialists"]
+            if isinstance(item, str) and item in allowed
+        ]
+    # Keep order and remove duplicates.
+    return list(dict.fromkeys(candidates))[:MAX_SPECIALISTS_PER_TASK]
+
+
+def run_specialist(
+    client: OpenAI,
+    reservation: dict[str, Any],
+    specialist: dict[str, Any],
+    message: str,
+) -> tuple[str, str]:
+    system_prompt = (
+        "You are one specialist in a multi-agent AI team. "
+        "Answer in Persian (Dari) unless the user asks for another language. "
+        "Work only from your assigned professional perspective. "
+        "Separate facts from assumptions, state uncertainty, and never claim external actions. "
+        "Do not invent sources, citations, file access, browsing, or test execution. "
+        f"Your specialist name is {specialist['name']}. "
+        f"Your remit: {specialist['role']} "
+        + " ".join(specialist["instructions"])
+    )
+    answer = call_free_model(
+        client,
+        reservation,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": message},
+        ],
+        max_tokens=700,
+    )
+    return specialist["name"], answer
+
+
+def run_code_managed_team(
+    client: OpenAI,
+    reservation: dict[str, Any],
+    message: str,
+) -> tuple[str, list[str]]:
+    """Manager routes in application code; specialists are ordinary text-completion calls."""
+    available = [
+        {"name": item["name"], "role": item["role"]} for item in SPECIALISTS
+    ]
+    router_prompt = (
+        "You are the central manager. Select the most relevant specialists for the task. "
+        "Choose between 1 and 3 names only from this list, and return strict JSON only in "
+        "this shape: {\"specialists\":[\"Research Analyst\"]}. "
+        "Do not include explanations or any other keys. "
+        f"Available specialists: {json.dumps(available, ensure_ascii=False)}"
+    )
+    router_answer = call_free_model(
+        client,
+        reservation,
+        [
+            {"role": "system", "content": router_prompt},
+            {"role": "user", "content": message},
+        ],
+        max_tokens=180,
+    )
+    selected_names = parse_specialist_selection(router_answer)
+    if not selected_names:
+        selected_names = heuristic_specialist_selection(message)
+
+    specialist_by_name = {item["name"]: item for item in SPECIALISTS}
+    selected = [specialist_by_name[name] for name in selected_names]
+
+    results: dict[str, str] = {}
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(3, len(selected))) as executor:
+        futures = {
+            executor.submit(run_specialist, client, reservation, item, message): item["name"]
+            for item in selected
+        }
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                result_name, answer = future.result()
+                results[result_name] = answer
+            except Exception as exc:
+                logger.warning("Specialist %s failed (%s).", name, type(exc).__name__)
+                errors.append(name)
+
+    if not results:
+        raise RuntimeError("No specialist returned a usable answer.")
+
+    ordered_results = [
+        {"name": name, "answer": results[name]}
+        for name in selected_names if name in results
+    ]
+    synthesis_prompt = (
+        "You are the Central Manager of a five-specialist AI team. "
+        "Synthesize the specialist reports into one useful answer in Persian (Dari), "
+        "unless the user requested another language. "
+        "Do not invent facts or citations. Resolve disagreements explicitly; label "
+        "uncertainty and missing evidence. Give practical next steps when useful. "
+        "Do not claim browsing, code execution, file changes, or external actions. "
+        "Be direct and avoid repeating the same point."
+    )
+    synthesis_user = (
+        "Original user task:\n" + message + "\n\n"
+        "Specialist reports:\n" + json.dumps(ordered_results, ensure_ascii=False)
+    )
+    final_answer = call_free_model(
+        client,
+        reservation,
+        [
+            {"role": "system", "content": synthesis_prompt},
+            {"role": "user", "content": synthesis_user},
+        ],
+        max_tokens=1600,
+    )
+    if errors:
+        final_answer += (
+            "\n\nیادداشت اجرا: پاسخ متخصصان زیر در این نوبت در دسترس نبود: "
+            + "، ".join(errors)
+        )
+    return final_answer, [item["name"] for item in selected if item["name"] in results]
 
 
 def session_token_from_header(authorization: Optional[str]) -> Optional[str]:
@@ -294,15 +415,6 @@ def require_auth(authorization: Optional[str]) -> None:
     )
 
 
-def pollinations_api_key(authorization: Optional[str]) -> Optional[str]:
-    supplied = session_token_from_header(authorization)
-    session = active_session(supplied)
-    if not session:
-        return None
-    key = session.get("pollinations_api_key")
-    return key if isinstance(key, str) and key.startswith("sk_") else None
-
-
 class DevicePollRequest(BaseModel):
     flow_id: str = Field(min_length=16, max_length=128)
 
@@ -310,7 +422,7 @@ class DevicePollRequest(BaseModel):
 app = FastAPI(
     title=APP_NAME,
     version="0.2.0",
-    description="A cloud-hosted Agno team with five specialists and Pollinations BYOP sign-in.",
+    description="A cloud-hosted multi-agent team using code-managed delegation and OpenRouter free models.",
 )
 
 
@@ -363,7 +475,7 @@ async def start_pollinations_device_flow() -> dict:
         "user_code": user_code,
         "interval": interval,
         "expires_in": expires_in,
-        "budget_notice": "On the Pollinations consent screen, keep the spending budget at $0. The server only selects models with exactly zero input and output prices.",
+        "budget_notice": "This approval only opens an app session. Model requests use OpenRouter Free; no Pollinations model is called by this app.",
     }
 
 
@@ -416,7 +528,6 @@ async def poll_pollinations_device_flow(request: DevicePollRequest) -> dict:
     with auth_lock:
         pending_devices.pop(request.flow_id, None)
         authorized_sessions[local_session_token] = {
-            "pollinations_api_key": api_key,
             "expires_at": time.time() + expires_in,
         }
 
@@ -424,7 +535,7 @@ async def poll_pollinations_device_flow(request: DevicePollRequest) -> dict:
         "status": "authorized",
         "session_token": local_session_token,
         "expires_in": expires_in,
-        "provider": "Pollinations",
+        "provider": "App session (Pollinations authorization)",
     }
 
 
@@ -434,7 +545,7 @@ def check_local_session(authorization: Optional[str] = Header(default=None)) -> 
     return {
         "authenticated": bool(session),
         "expires_at": int(session["expires_at"]) if session else None,
-        "provider": "Pollinations" if session else None,
+        "provider": "App session" if session else None,
     }
 
 
@@ -448,13 +559,24 @@ def logout_local_session(authorization: Optional[str] = Header(default=None)) ->
 
 @app.get("/api/free-models")
 def api_free_models() -> dict:
-    models = discover_zero_price_tool_models()
+    configured = bool(OPENROUTER_API_KEY)
     return {
-        "count": len(models),
-        "models": models,
-        "selection_policy": "Only models whose live catalog input and output text-token prices are both exactly zero and whose catalog declares tool-calling support.",
+        "provider": "OpenRouter",
+        "model": OPENROUTER_MODEL,
+        "provider_configured": configured,
+        "count": 1 if configured else 0,
+        "models": [OPENROUTER_MODEL] if configured else [],
+        "selection_policy": (
+            "Uses the OpenRouter free-only router. The app never sends a paid model ID "
+            "or configures paid fallbacks."
+        ),
+        "delegation": "Code-managed routing; model tool calling is not required.",
+        "internal_daily_request_limit": OPENROUTER_DAILY_CALL_LIMIT,
+        "internal_per_minute_request_limit": OPENROUTER_CALLS_PER_MINUTE_LIMIT,
+        "max_model_requests_per_task": MAX_MODEL_CALLS_PER_TASK,
         "paid_fallbacks_enabled": False,
     }
+
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -486,20 +608,20 @@ a{color:#176b48}
 <body>
 <main>
 <h1>مدیر مرکزی تیم هوش مصنوعی</h1>
-<p>برای فعال‌کردن تیم، حساب Pollinations خود را یک‌بار تأیید کن. نیازی به ساخت، کپی یا واردکردن دستی API Key نیست.</p>
+<p>برای ورود امن به رابط تیم، حساب Pollinations را تأیید کن. فراخوانی مدل‌ها از مسیر OpenRouter Free انجام می‌شود؛ کلید OpenRouter فقط در تنظیمات محرمانهٔ سرور نگهداری می‌شود و در مرورگر یا PowerShell وارد نمی‌شود.</p>
 <div id="signin">
   <div class="status" id="auth-status">وضعیت اتصال: هنوز وارد نشده‌ای.</div>
-  <button id="connect">اتصال امن حساب هوش مصنوعی</button>
+  <button id="connect">تأیید ورود امن به تیم</button>
   <button id="logout" class="secondary" hidden>قطع اتصال</button>
   <div id="device-info"></div>
-  <p class="small">در صفحهٔ تأیید ارائه‌دهنده، سقف مصرف را روی ۰ دالر نگه‌دار و دسترسی را فقط به متن محدود کن. این برنامه فقط مدلی را اجرا می‌کند که قیمت ورودی و خروجی آن در فهرست زنده دقیقاً صفر باشد؛ مدل پولی جایگزین نمی‌شود.</p>
+  <p class="small">تأیید Pollinations فقط برای بازکردن نشست برنامه است؛ این برنامه کلید Pollinations را نگهداری یا برای تولید پاسخ استفاده نمی‌کند. مدل‌ها از مسیر رایگان OpenRouter Free انتخاب می‌شوند و هیچ شناسهٔ مدل پولی یا جایگزین پولی به درخواست افزوده نمی‌شود.</p>
 </div>
-<p id="model-status" class="small">در حال بررسی مدل‌های متنی واقعاً رایگان و دارای ابزار...</p>
+<p id="model-status" class="small">در حال بررسی پیکربندی OpenRouter Free...</p>
 <label for="message"><strong>درخواست خود را بنویس</strong></label>
 <textarea id="message" placeholder="مثلاً: برای ساخت یک برنامهٔ امن، معماری، کد و مراحل آزمایش را طراحی کن." disabled></textarea>
 <button id="send" disabled>ارسال به مدیر مرکزی</button>
 <div id="answer">پاسخ تیم اینجا نمایش داده می‌شود.</div>
-<p class="small">کلید Pollinations در حافظهٔ سرور نگهداری می‌شود و در GitHub، فایل‌ها یا متغیرهای Render ذخیره نمی‌شود. توکن نشست محلی فقط در حافظهٔ نشست مرورگر نگهداری می‌شود.</p>
+<p class="small">کلید OpenRouter فقط در متغیر محرمانهٔ Render نگهداری می‌شود. کلید Pollinations پس از تأیید ورود دور انداخته می‌شود. توکن نشست فقط در sessionStorage مرورگر ذخیره می‌شود. سقف داخلی برنامه ۴۵ درخواست مدل در روز UTC است؛ محدودیت ارائه‌دهنده نیز جداگانه اعمال می‌شود.</p>
 <p><a href="/providers">مشاهدهٔ فهرست مخزن‌های راهنمای API</a> · <a href="/health">وضعیت سرویس</a></p>
 </main>
 <script>
@@ -513,11 +635,12 @@ const sendButton=document.getElementById('send');
 const answerBox=document.getElementById('answer');
 let sessionToken=sessionStorage.getItem('aiTeamSession')||'';
 let freeModelCount=0;
+let providerConfigured=false;
 
 function setConnected(value){
-  authStatus.textContent=value?'وضعیت اتصال: حساب Pollinations متصل است.':'وضعیت اتصال: هنوز وارد نشده‌ای.';
-  messageBox.disabled=!value||freeModelCount===0;
-  sendButton.disabled=!value||freeModelCount===0;
+  authStatus.textContent=value?'وضعیت ورود: نشست برنامه فعال است.':'وضعیت ورود: هنوز وارد نشده‌ای.';
+  messageBox.disabled=!value||!providerConfigured;
+  sendButton.disabled=!value||!providerConfigured;
   logoutButton.hidden=!value;
   connectButton.hidden=value;
 }
@@ -525,14 +648,17 @@ async function refreshModels(){
   try{
     const response=await fetch('/api/free-models',{cache:'no-store'});
     const data=await response.json();
+    providerConfigured=Boolean(data.provider_configured);
     freeModelCount=Number(data.count||0);
-    modelStatus.textContent=freeModelCount
-      ? 'مدل‌های متنی با قیمت صفر و پشتیبانی از ابزار پیدا شد: '+freeModelCount+' مدل.'
-      : 'اکنون هیچ مدل متنی با قیمت صفر و پشتیبانی از ابزار در فهرست زنده تأیید نشد؛ هیچ مدل پولی استفاده نخواهد شد.';
+    modelStatus.textContent=providerConfigured
+      ? 'OpenRouter Free تنظیم شده است. واگذاری کار بین متخصصان در کد برنامه انجام می‌شود؛ سقف داخلی ۴۵ درخواست مدل در روز و ۱۸ درخواست در دقیقه است.'
+      : 'کلید OpenRouter در سرور تنظیم نشده است. مدیر سرویس باید OPENROUTER_API_KEY را در Render اضافه کند؛ تا آن زمان هیچ درخواست مدلی ارسال نمی‌شود.';
   }catch(e){
-    modelStatus.textContent='فهرست مدل‌های رایگان در دسترس نیست؛ بعداً دوباره بررسی کن.';
+    modelStatus.textContent='وضعیت OpenRouter قابل دریافت نیست؛ بعداً دوباره بررسی کن.';
+    providerConfigured=false;
     freeModelCount=0;
   }
+  setConnected(Boolean(sessionToken));
 }
 async function validateSession(){
   if(!sessionToken){setConnected(false);return;}
@@ -572,7 +698,7 @@ connectButton.addEventListener('click',async()=>{
       if(poll.status==='authorized'){
         sessionToken=poll.session_token;
         sessionStorage.setItem('aiTeamSession',sessionToken);
-        deviceInfo.textContent='اتصال موفق شد. حالا می‌توانی درخواست بفرستی.';
+        deviceInfo.textContent='ورود به برنامه تأیید شد. مدل‌ها از مسیر OpenRouter Free اجرا می‌شوند.';
         setConnected(true);
         if(authWindow&&!authWindow.closed) authWindow.close();
         return;
@@ -786,16 +912,16 @@ footer{padding:18px 4px;color:#64748b;font-size:12px}
 مخازن GitHub فقط فهرست راهنما هستند و کلید API آماده ارائه نمی‌کنند. این سرور کلیدهای افشاشده را جمع‌آوری یا استفاده نمی‌کند. فقط کلیدهایی را در Render ذخیره کن که خودت از ارائه‌دهنده گرفته‌ای.
 </section>
 <section class="card" style="margin-bottom:18px">
-<h2>روش اتصال فعلی تیم</h2>
-<p>این نسخه از Pollinations با روش تأیید حساب (Device Authorization) استفاده می‌کند. در صفحهٔ اصلی روی «اتصال امن حساب هوش مصنوعی» بزن؛ لازم نیست API Key بسازی، کپی کنی یا در Render وارد کنی.</p>
-<p>هنگام تأیید حساب، بودجه را روی صفر دالر تنظیم کن و فقط دسترسی متن را بده. برنامه تنها مدل‌هایی را می‌پذیرد که فهرست زنده، قیمت ورودی و خروجی متن را دقیقاً صفر و پشتیبانی ابزار را تأیید کند.</p>
-<p id="provider-status" class="note">در حال بررسی مدل‌های رایگانِ واجد شرایط...</p>
+<h2>روش اجرای فعلی تیم</h2>
+<p>مدل‌گردان ثابت <code>openrouter/free</code> در OpenRouter استفاده می‌شود؛ برنامه شناسهٔ مدل پولی ارسال نمی‌کند و مدل پولی را جایگزین نمی‌کند.</p>
+<p>برای فعال‌کردن اتصال، یک کلید API از حساب خود در OpenRouter بساز و آن را فقط به‌صورت متغیر محرمانه با نام <code>OPENROUTER_API_KEY</code> در Render ثبت کن. کلید را در GitHub، صفحهٔ مرورگر یا PowerShell قرار نده.</p>
+<p id="provider-status" class="note">در حال بررسی پیکربندی OpenRouter Free...</p>
 <div class="links">
-<a href="https://enter.pollinations.ai/" target="_blank" rel="noopener noreferrer">حساب Pollinations</a> ·
-<a href="https://gen.pollinations.ai/docs" target="_blank" rel="noopener noreferrer">مستندات رسمی و شرایط API</a> ·
-<a href="https://gen.pollinations.ai/text/models" target="_blank" rel="noopener noreferrer">فهرست زندهٔ مدل‌های متن</a>
+<a href="https://openrouter.ai/settings/keys" target="_blank" rel="noopener noreferrer">ساخت کلید API در OpenRouter</a> ·
+<a href="https://openrouter.ai/collections/free-models" target="_blank" rel="noopener noreferrer">فهرست مدل‌های رایگان</a> ·
+<a href="https://openrouter.ai/docs" target="_blank" rel="noopener noreferrer">مستندات رسمی OpenRouter</a>
 </div>
-<p class="small">کلید خصوصی پس از اجازهٔ صاحب حساب، فقط در حافظهٔ سرور نگهداری می‌شود و در GitHub یا متغیرهای Render ذخیره نمی‌شود. به دلیل استفاده از حافظهٔ موقت Render Free، پس از خواب یا راه‌اندازی دوباره باید اتصال حساب را دوباره تأیید کنی. هیچ مدل پولی به‌عنوان جایگزین استفاده نمی‌شود.</p>
+<p class="small">این برنامه حداکثر ۴۵ درخواست مدل در روز UTC و حداکثر ۵ درخواست برای هر وظیفه رزرو می‌کند. پلن رایگان OpenRouter نیز سقف و محدودیت نرخ خود را جداگانه اعمال می‌کند. نشست ورود برنامه در حافظهٔ Render نگهداری می‌شود و پس از راه‌اندازی دوباره باید دوباره وارد شوی.</p>
 </section>
 <section class="grid">""" + items + """</section>
 <footer>پلن رایگان، دسترسی از کشور، محدودیت نرخ و قیمت‌ها ممکن است تغییر کنند. پیش از استفاده، مستندات رسمی ارائه‌دهنده را بررسی کن. داشتن چند مخزن به معنای داشتن چند منبع مستقل یا چند برابر شدن سهمیه نیست.</footer>
@@ -805,9 +931,9 @@ fetch('/api/free-models').then(async response=>{
  const data=await response.json();
  if(!response.ok) throw new Error('Model catalog unavailable');
  const count=Number(data.count||0);
- document.getElementById('provider-status').textContent=count
-  ? 'تعداد مدل‌های دارای قیمت صفر و پشتیبانی ابزار در فهرست زنده: '+count+'. این فقط کشف مدل است؛ پاسخ واقعی پس از ورود حساب آزمایش می‌شود.'
-  : 'در حال حاضر هیچ مدل متنی با قیمت ورودی و خروجی صفر و پشتیبانی ابزار در فهرست زنده تأیید نشد؛ برنامه مدل پولی را جایگزین نمی‌کند.';
+ document.getElementById('provider-status').textContent=data.provider_configured
+  ? 'OpenRouter Free پیکربندی شده است. واگذاری به متخصصان در کد برنامه انجام می‌شود و به قابلیت Tool Calling مدل نیاز نیست.'
+  : 'OPENROUTER_API_KEY در Render تنظیم نشده است؛ تا زمان ثبت کلید، هیچ درخواست مدلی ارسال نمی‌شود.';
 }).catch(()=>{document.getElementById('provider-status').textContent='فهرست مدل‌های زنده قابل دریافت نیست؛ بعداً دوباره بررسی کن.';});
 </script>
 </body></html>"""
@@ -827,38 +953,50 @@ def health() -> dict:
     return {
         "status": "ok",
         "service": "ai-team-cloud",
-        "version": "0.2.1",
-        "chat_authentication": "Pollinations BYOP device authorization",
-        "manual_provider_api_key_required": False,
-        "pollinations_device_flow_enabled": True,
+        "version": "0.3.0",
+        "chat_authentication": "Pollinations device authorization used only for app-session sign-in",
+        "model_provider": "OpenRouter Free",
+        "model_route": OPENROUTER_MODEL,
+        "openrouter_key_configured": bool(OPENROUTER_API_KEY),
+        "delegation": "code-managed; no model tool-calling requirement",
         "session_storage": "in-memory; sign in again after service restart or sleep",
-        "zero_price_tool_model_only": True,
-        "provider_fallback_order": ["Pollinations zero-price catalog models only"],
+        "internal_daily_request_limit": OPENROUTER_DAILY_CALL_LIMIT,
+        "internal_per_minute_request_limit": OPENROUTER_CALLS_PER_MINUTE_LIMIT,
+        "paid_model_ids_sent": False,
         "paid_provider_fallbacks_enabled": False,
         "legacy_api_token_configured": bool(API_TOKEN),
     }
 
 
+
 @app.get("/api/providers/status")
 def providers_status(authorization: Optional[str] = Header(default=None)) -> dict:
     require_auth(authorization)
-    models = discover_zero_price_tool_models()
+    with quota_lock:
+        _reset_quota_day_locked()
+        used = quota_used
+        reserved = quota_reserved
     return {
-        "provider": "Pollinations BYOP",
-        "device_flow_enabled": True,
-        "manual_provider_api_key_required": False,
-        "zero_price_tool_models": models,
-        "zero_price_tool_model_count": len(models),
+        "provider": "OpenRouter Free",
+        "model_route": OPENROUTER_MODEL,
+        "configured": bool(OPENROUTER_API_KEY),
+        "delegation": "code-managed",
+        "tool_calling_required": False,
+        "daily_internal_request_limit": OPENROUTER_DAILY_CALL_LIMIT,
+        "per_minute_internal_request_limit": OPENROUTER_CALLS_PER_MINUTE_LIMIT,
+        "requests_used_today": used,
+        "requests_reserved": reserved,
         "paid_fallbacks_enabled": False,
         "session_storage": "in-memory; sign in again after service restart or sleep",
     }
+
 
 @app.get("/api/agents")
 def agents(authorization: Optional[str] = Header(default=None)) -> dict:
     require_auth(authorization)
     return {
         "manager": "Central Manager",
-        "mode": "coordinate",
+        "mode": "code-managed",
         "specialists": [
             {"name": item["name"], "role": item["role"]} for item in SPECIALISTS
         ],
@@ -870,23 +1008,7 @@ def chat(
     request: ChatRequest,
     authorization: Optional[str] = Header(default=None),
 ) -> ChatResponse:
-    user_api_key = pollinations_api_key(authorization)
-    if not user_api_key:
-        raise HTTPException(
-            status_code=401,
-            detail="Sign in with Pollinations first. No API key needs to be copied or pasted.",
-        )
-
-    selected_model = selected_zero_price_model()
-    if not selected_model:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "No live Pollinations text model currently meets the strict free-only rule "
-                "(zero input price, zero output price, and tool-calling support). "
-                "No paid model or paid fallback was used."
-            ),
-        )
+    require_auth(authorization)
 
     if not chat_lock.acquire(blocking=False):
         raise HTTPException(
@@ -894,35 +1016,45 @@ def chat(
             detail="Another team task is running. Try again shortly.",
         )
 
+    reservation: Optional[dict[str, Any]] = None
     try:
-        team = build_team(user_api_key)
-        if team is None:
-            raise HTTPException(
-                status_code=503,
-                detail="A verified zero-price tool-calling model is not currently available.",
-            )
-
-        result = team.run(request.message)
-        content = getattr(result, "content", None)
-        if content is None or not str(content).strip():
-            raise HTTPException(
-                status_code=502,
-                detail="The model returned an empty response. Check Pollinations availability and account limits.",
-            )
-
+        client = build_openrouter_client()
+        reservation = reserve_task_budget()
+        answer, used_specialists = run_code_managed_team(
+            client,
+            reservation,
+            request.message,
+        )
         return ChatResponse(
-            answer=str(content),
-            team="Central Manager",
-            specialists=[item["name"] for item in SPECIALISTS],
-            providers_available=[f"Pollinations: {selected_model} (catalog-listed zero-price model)"],
+            answer=answer,
+            team="Central Manager (code-managed orchestration)",
+            specialists=used_specialists,
+            providers_available=[f"OpenRouter Free: {OPENROUTER_MODEL}"],
         )
     except HTTPException:
         raise
-    except Exception as exc:
-        logger.error("Team execution failed (%s). Authorization credentials are not logged.", type(exc).__name__)
+    except RateLimitError:
+        raise HTTPException(
+            status_code=429,
+            detail="OpenRouter free-tier rate limit was reached. No paid model fallback was attempted.",
+        ) from None
+    except APIConnectionError:
         raise HTTPException(
             status_code=502,
-            detail="Team execution failed. Check service status and provider availability; secret values are not returned.",
+            detail="Could not connect to OpenRouter. No paid provider fallback was attempted.",
+        ) from None
+    except APIError as exc:
+        logger.warning("OpenRouter request failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="OpenRouter Free rejected or failed the request. No paid model fallback was attempted.",
+        ) from None
+    except Exception as exc:
+        logger.error("Team execution failed (%s). API credentials are not logged.", type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="Team execution failed. No paid model or provider fallback was attempted.",
         ) from None
     finally:
+        release_unused_task_slots(reservation)
         chat_lock.release()
