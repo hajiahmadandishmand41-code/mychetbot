@@ -2,9 +2,10 @@ import logging
 import os
 import secrets
 import threading
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from agno.agent import Agent
+from agno.models.openai import OpenAIChat
 from agno.models.openrouter import OpenRouter
 from agno.team import Team
 from agno.team.mode import TeamMode
@@ -21,6 +22,26 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
+CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/zai-org/glm-4.7-flash")
+COHERE_API_KEY = os.getenv("COHERE_API_KEY", "")
+COHERE_MODEL = os.getenv("COHERE_MODEL", "command-a-plus-05-2026")
+ZAI_API_KEY = os.getenv("ZAI_API_KEY", "")
+ZAI_MODEL = os.getenv("ZAI_MODEL", "glm-4.6")
+ZAI_ENABLE_PAID = os.getenv("ZAI_ENABLE_PAID", "").lower() == "true"
+SAMBANOVA_API_KEY = os.getenv("SAMBANOVA_API_KEY", "")
+SAMBANOVA_MODEL = os.getenv("SAMBANOVA_MODEL", "GLM-5.3")
+SAMBANOVA_ENABLE_BILLING = os.getenv("SAMBANOVA_ENABLE_BILLING", "").lower() == "true"
+CUSTOM_LLM_API_KEY = os.getenv("CUSTOM_LLM_API_KEY", "")
+CUSTOM_LLM_BASE_URL = os.getenv("CUSTOM_LLM_BASE_URL", "")
+CUSTOM_LLM_MODEL = os.getenv("CUSTOM_LLM_MODEL", "")
+CUSTOM_LLM_NAME = os.getenv("CUSTOM_LLM_NAME", "Custom OpenAI-compatible")
+CUSTOM_LLM_ENABLE = os.getenv("CUSTOM_LLM_ENABLE", "").lower() == "true"
+AI_PROVIDER_ORDER = os.getenv(
+    "AI_PROVIDER_ORDER",
+    "openrouter,groq,cloudflare,cohere,zai,sambanova,custom",
+)
 
 chat_lock = threading.Lock()
 
@@ -33,7 +54,7 @@ class ChatResponse(BaseModel):
     answer: str
     team: str
     specialists: list[str]
-    provider_path: list[str]
+    providers_available: list[str]
 
 
 SPECIALISTS = [
@@ -85,36 +106,161 @@ SPECIALISTS = [
 ]
 
 
-def make_primary_model() -> OpenRouter:
-    return OpenRouter(
-        id=OPENROUTER_MODEL,
-        api_key=OPENROUTER_API_KEY,
-        max_tokens=1200,
-    )
+def make_provider_factories() -> dict[str, tuple[str, Callable[[], Any]]]:
+    """Build only providers with explicitly configured credentials.
+
+    OpenAI-compatible providers use Agno's OpenAIChat adapter. Credentials are
+    read only from environment variables and are never returned by status APIs.
+    """
+    factories: dict[str, tuple[str, Callable[[], Any]]] = {}
+
+    if OPENROUTER_API_KEY:
+        factories["openrouter"] = (
+            "OpenRouter",
+            lambda: OpenRouter(
+                id=OPENROUTER_MODEL,
+                api_key=OPENROUTER_API_KEY,
+                max_tokens=1200,
+            ),
+        )
+
+    if GROQ_API_KEY:
+        from agno.models.groq import Groq
+
+        factories["groq"] = (
+            "Groq",
+            lambda: Groq(id=GROQ_MODEL, api_key=GROQ_API_KEY),
+        )
+
+    if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
+        factories["cloudflare"] = (
+            "Cloudflare Workers AI",
+            lambda: OpenAIChat(
+                id=CLOUDFLARE_MODEL,
+                api_key=CLOUDFLARE_API_TOKEN,
+                base_url=(
+                    "https://api.cloudflare.com/client/v4/accounts/"
+                    f"{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+                ),
+                max_completion_tokens=1200,
+            ),
+        )
+
+    if COHERE_API_KEY:
+        factories["cohere"] = (
+            "Cohere Trial",
+            lambda: OpenAIChat(
+                id=COHERE_MODEL,
+                api_key=COHERE_API_KEY,
+                base_url="https://api.cohere.ai/compatibility/v1",
+                max_completion_tokens=1200,
+            ),
+        )
+
+    # Z.ai general API access can be metered/paid. Require an explicit opt-in.
+    if ZAI_API_KEY and ZAI_ENABLE_PAID:
+        factories["zai"] = (
+            "Z.ai (paid/plan access)",
+            lambda: OpenAIChat(
+                id=ZAI_MODEL,
+                api_key=ZAI_API_KEY,
+                base_url="https://api.z.ai/api/paas/v4",
+                max_completion_tokens=1200,
+            ),
+        )
+
+    # SambaNova's free plan requires purchased credits for inference.
+    if SAMBANOVA_API_KEY and SAMBANOVA_ENABLE_BILLING:
+        factories["sambanova"] = (
+            "SambaNova (credits/billing enabled)",
+            lambda: OpenAIChat(
+                id=SAMBANOVA_MODEL,
+                api_key=SAMBANOVA_API_KEY,
+                base_url="https://api.sambanova.ai/v1",
+                max_completion_tokens=1200,
+            ),
+        )
+
+    # Generic support for another provider listed in a repository.
+    # This is deliberately disabled unless explicitly enabled by the operator.
+    if (
+        CUSTOM_LLM_ENABLE
+        and CUSTOM_LLM_API_KEY
+        and CUSTOM_LLM_BASE_URL.startswith("https://")
+        and CUSTOM_LLM_MODEL
+    ):
+        factories["custom"] = (
+            CUSTOM_LLM_NAME,
+            lambda: OpenAIChat(
+                id=CUSTOM_LLM_MODEL,
+                api_key=CUSTOM_LLM_API_KEY,
+                base_url=CUSTOM_LLM_BASE_URL,
+                max_completion_tokens=1200,
+            ),
+        )
+
+    requested_order = [
+        item.strip().lower()
+        for item in AI_PROVIDER_ORDER.split(",")
+        if item.strip()
+    ]
+    ordered = {
+        key: factories[key]
+        for key in requested_order
+        if key in factories
+    }
+    for key, value in factories.items():
+        if key not in ordered:
+            ordered[key] = value
+    return ordered
 
 
-def make_fallback_models() -> list:
-    if not GROQ_API_KEY:
-        return []
-    from agno.models.groq import Groq
+def make_provider_models() -> list[tuple[str, Any]]:
+    return [
+        (provider_key, factory[1]())
+        for provider_key, factory in make_provider_factories().items()
+    ]
 
-    return [Groq(id=GROQ_MODEL, api_key=GROQ_API_KEY)]
+
+def configured_provider_names() -> list[str]:
+    return [
+        name for name, _model in make_provider_models()
+    ]
+
+
+def provider_configuration_status() -> dict[str, bool]:
+    return {
+        "openrouter": bool(OPENROUTER_API_KEY),
+        "groq": bool(GROQ_API_KEY),
+        "cloudflare_workers_ai": bool(CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID),
+        "cohere_trial": bool(COHERE_API_KEY),
+        "zai_key_present_but_paid_opt_in_required": bool(ZAI_API_KEY and ZAI_ENABLE_PAID),
+        "sambanova_key_present_but_billing_opt_in_required": bool(
+            SAMBANOVA_API_KEY and SAMBANOVA_ENABLE_BILLING
+        ),
+        "custom_openai_compatible": bool(
+            CUSTOM_LLM_ENABLE
+            and CUSTOM_LLM_API_KEY
+            and CUSTOM_LLM_BASE_URL.startswith("https://")
+            and CUSTOM_LLM_MODEL
+        ),
+    }
 
 
 def build_team() -> Optional[Team]:
-    if not OPENROUTER_API_KEY:
+    team_models = make_provider_models()
+    if not team_models:
         return None
 
-    fallback_models = make_fallback_models()
     members = []
-
     for specialist in SPECIALISTS:
+        member_models = make_provider_models()
         members.append(
             Agent(
                 name=specialist["name"],
                 role=specialist["role"],
-                model=make_primary_model(),
-                fallback_models=make_fallback_models(),
+                model=member_models[0][1],
+                fallback_models=[model for _name, model in member_models[1:]],
                 instructions=specialist["instructions"],
                 markdown=True,
             )
@@ -123,8 +269,8 @@ def build_team() -> Optional[Team]:
     return Team(
         name="Central Manager",
         mode=TeamMode.coordinate,
-        model=make_primary_model(),
-        fallback_models=fallback_models,
+        model=team_models[0][1],
+        fallback_models=[model for _name, model in team_models[1:]],
         members=members,
         instructions=[
             "You are the central manager of a five-specialist AI team.",
@@ -402,9 +548,22 @@ def health() -> dict:
         "status": "ok",
         "service": "ai-team-cloud",
         "version": "0.1.0",
-        "openrouter_configured": bool(OPENROUTER_API_KEY),
-        "groq_fallback_configured": bool(GROQ_API_KEY),
         "api_token_configured": bool(API_TOKEN),
+        "providers_configured": provider_configuration_status(),
+        "provider_fallback_order": configured_provider_names(),
+    }
+
+
+@app.get("/api/providers/status")
+def providers_status(authorization: Optional[str] = Header(default=None)) -> dict:
+    require_auth(authorization)
+    return {
+        "configured": provider_configuration_status(),
+        "fallback_order": configured_provider_names(),
+        "note": (
+            "Configured means credentials are present; it does not prove that the "
+            "provider key is valid, the account is eligible, or quota remains."
+        ),
     }
 
 
@@ -430,7 +589,7 @@ def chat(
     if team is None:
         raise HTTPException(
             status_code=503,
-            detail="No model provider is configured. Set OPENROUTER_API_KEY in the hosting dashboard.",
+            detail="No provider credentials are configured. Add at least one supported provider key in Render Environment.",
         )
 
     if not chat_lock.acquire(blocking=False):
@@ -448,15 +607,11 @@ def chat(
                 detail="The model returned an empty response. Check provider limits and server logs.",
             )
 
-        provider_path = ["OpenRouter"]
-        if GROQ_API_KEY:
-            provider_path.append("Groq (fallback enabled)")
-
         return ChatResponse(
             answer=str(content),
             team="Central Manager",
             specialists=[item["name"] for item in SPECIALISTS],
-            provider_path=provider_path,
+            providers_available=configured_provider_names(),
         )
     except HTTPException:
         raise
